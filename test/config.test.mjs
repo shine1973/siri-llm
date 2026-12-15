@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DEFAULT_ACCOUNT_TEXT, IMAGE_PROVIDERS, TIMEOUT, defaultSystemPrompt, maskKey, normalizeRelayURL, parseArgument, resolveConfig, resolveImageConfig } from "../src/config.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "../src/compose.mjs";
 import { DEFAULT_VISION_PROMPT } from "../src/vision.mjs";
-import { resolveProviderName } from "../src/providers.mjs";
+import { DEEPSEEK_WEB_TOOLS, resolveProviderName } from "../src/providers.mjs";
 import { argString } from "./helpers.mjs";
 
 test("parseArgument：值里可以放 & = % + 这些字符，不会被截断", () => {
@@ -224,4 +224,21 @@ test("视觉智能提示词：不填用内置的，填了用填的；和对话�
 	assert.deepEqual([custom.visionPrompt, custom.system, custom.composePrompt], ["你是识图专家", defaultSystemPrompt(false), DEFAULT_COMPOSE_PROMPT]);
 	const other = resolveConfig({ GrokKey: "k", SystemPrompt: "S", ComposePrompt: "C" });
 	assert.equal(other.visionPrompt, DEFAULT_VISION_PROMPT);
+});
+
+test("resolveConfig：内置 DeepSeek Flash 系列自动带上原生联网与读链接工具；pro / 旧模型与别家不带", () => {
+	assert.deepEqual(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k" }).serverTools, DEEPSEEK_WEB_TOOLS);
+	assert.deepEqual(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", DeepSeekModel: "deepseek-v4.1-flash-1214" }).serverTools, DEEPSEEK_WEB_TOOLS);
+	for (const model of ["deepseek-v4-pro", "deepseek-chat"]) {
+		assert.equal(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", DeepSeekModel: model }).serverTools, undefined, model);
+	}
+	for (const args of [
+		{ Provider: "grok", GrokKey: "k" },
+		{ Provider: "openai", OpenAIKey: "k" },
+		{ Provider: "claude", ClaudeKey: "k" },
+		{ Provider: "gemini", GeminiKey: "k" },
+		{ Provider: "relay", RelayURL: "https://a.com/v1", RelayModel: "m" },
+	]) {
+		assert.equal(resolveConfig(args).serverTools, undefined, args.Provider);
+	}
 });

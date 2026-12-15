@@ -4,6 +4,7 @@ import { surge } from "./surge-global.mjs";
 import { resolveConfig } from "../src/config.mjs";
 import { IMAGE_TOOL } from "../src/image.mjs";
 import { UpstreamError, buildRequest, callModel, endpoint, failureText, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
+import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
 import { describeNow } from "../src/now.mjs";
 import { reply, startUpstream } from "./helpers.mjs";
 
@@ -241,4 +242,56 @@ test("callModel：可以指定系统提示词（写作工具用自己的），�
 	const claude = relay({ RelayURL: `${up.url}/v1`, RelayFormat: "anthropic", SystemPrompt: "默认的提示词" });
 	await callModel(claude, [text("x")], { system: "Claude 用的另一份" });
 	assert.ok(up.requests[2].body.system.startsWith("Claude 用的另一份\n\n当前时间："));
+});
+
+test("buildRequest：serverTools 可以单独发送，也可以和客户端函数工具合并进同一个 tools 数组；都为空时不发 tools", () => {
+	const ds = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds" });
+	const onlyServer = JSON.parse(buildRequest(ds, "s", [text("搜索 DeepSeek")], { serverTools: ds.serverTools }).body);
+	assert.deepEqual(onlyServer.tools, DEEPSEEK_WEB_TOOLS);
+
+	const merged = JSON.parse(buildRequest(ds, "s", [text("查一下再画图")], { tools: [IMAGE_TOOL], serverTools: ds.serverTools }).body);
+	assert.deepEqual(merged.tools, [
+		{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } },
+		...DEEPSEEK_WEB_TOOLS,
+	]);
+
+	const empty = JSON.parse(buildRequest(ds, "s", [text("你好")], { tools: [], serverTools: [] }).body);
+	assert.ok(!("tools" in empty));
+});
+
+test("parseResponse：DeepSeek 原生联网响应（前置换行保活、reasoning_content、server_tool_calls、annotations，以及混合画图工具或 200 内嵌报错）", () => {
+	const webReply = `\n\n${JSON.stringify({
+		choices: [
+			{
+				finish_reason: "stop",
+				message: {
+					role: "assistant",
+					reasoning_content: "先搜索 DeepSeek 最新动态",
+					content: "DeepSeek V4.1-Flash 支持原生联网搜索与读链接。",
+					annotations: [{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com", title: "DeepSeek Docs", start_index: 0, end_index: 12 } }],
+					server_tool_calls: [{ index: 0, reasoning_content: "", calls: [{ index: 0, type: "deepseek_web_search", kind: "search", status: "completed" }] }],
+				},
+			},
+		],
+	})}`;
+	assert.deepEqual(parseResponse(200, webReply), { text: "DeepSeek V4.1-Flash 支持原生联网搜索与读链接。", toolCalls: [] });
+
+	const mixed = JSON.stringify({
+		choices: [
+			{
+				finish_reason: "tool_calls",
+				message: {
+					role: "assistant",
+					reasoning_content: "查完资料后决定画图",
+					content: null,
+					server_tool_calls: [{ index: 0, calls: [{ index: 0, type: "deepseek_web_search", status: "completed" }] }],
+					tool_calls: [{ id: "call_1", type: "function", function: { name: "generate_image", arguments: JSON.stringify({ prompt: "a blue whale", caption: "蓝鲸" }) } }],
+				},
+			},
+		],
+	});
+	assert.deepEqual(parseResponse(200, mixed), { text: "", toolCalls: [{ name: "generate_image", arguments: { prompt: "a blue whale", caption: "蓝鲸" } }] });
+
+	const inlineError = `\n${JSON.stringify({ error: { type: "api_error", message: "The model failed to generate a complete response." }, usage: { input_tokens: 10 } })}`;
+	assert.throws(() => parseResponse(200, inlineError), /上游报错：The model failed to generate a complete response/);
 });

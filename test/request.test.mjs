@@ -744,6 +744,7 @@ test("视觉智能：默认 DeepSeek（deepseek-flash）支持识图，正常发
 	assert.equal(json.content, "这是一杯咖啡。");
 	assert.equal(up.requests[0].url, "/v1/chat/completions");
 	assert.equal(up.requests[0].body.model, "deepseek-flash");
+	assert.ok(!("tools" in up.requests[0].body), "视觉智能不带搜索或画图工具");
 	assert.deepEqual(up.requests[0].body.messages[1].content, [{ type: "image_url", image_url: { url: IMG.image_url.url } }]);
 });
 
@@ -776,4 +777,114 @@ test("日志里按功能标明：对话、创作、视觉；Surge 面板的「�
 	}
 	const text = logs.join("|");
 	for (const label of ["对话 中转 m-1 成功", "创作 中转 m-1 成功", "视觉 中转 m-1 成功", "写作工具已在设置里关闭，原样放行"]) assert.ok(text.includes(label), `${label}：${text}`);
+});
+
+// ---------- DeepSeek 原生联网与读链接 ----------
+
+test("DeepSeek 对话（deepseek-flash）：没配画图时也会带上原生联网与读链接工具，能正常解析联网搜索响应", async t => {
+	const up = await startUpstream((_, res) =>
+		reply(
+			res,
+			`\n\n${JSON.stringify({
+				choices: [
+					{
+						finish_reason: "stop",
+						message: {
+							role: "assistant",
+							reasoning_content: "搜索 DeepSeek 官方文档",
+							content: "DeepSeek API 已原生支持网页搜索与链接读取。",
+							annotations: [{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com", title: "DeepSeek Docs", start_index: 0, end_index: 10 } }],
+							server_tool_calls: [{ index: 0, reasoning_content: "", calls: [{ index: 0, type: "deepseek_web_search", kind: "deep_search", status: "completed" }] }],
+						},
+					},
+				],
+			})}`,
+		),
+	);
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.deepseek.com", up.url);
+
+	const { json, frames } = await trigger({ body: ask("嘿Siri用千问帮我搜索 DeepSeek"), args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test" } });
+	assert.equal(json.content, "DeepSeek API 已原生支持网页搜索与链接读取。");
+	assert.equal(json.summary, "搜索 DeepSeek");
+	assert.equal(frames.at(-1).event, "session.response.done");
+
+	const [req] = up.requests;
+	assert.equal(req.url, "/v1/chat/completions");
+	assert.equal(req.body.model, "deepseek-flash");
+	assert.equal(req.body.messages[1].content, "搜索 DeepSeek");
+	assert.deepEqual(req.body.tools, [
+		{ type: "deepseek_web_search" },
+		{ type: "deepseek_read_url" },
+	]);
+});
+
+test("DeepSeek 对话（deepseek-flash）+ Gemini 画图：tools 同时包含 generate_image 与 DeepSeek 原生联网工具，且画图端到端走通", async t => {
+	const png = fakePng(640, 480, 900);
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/v1/chat/completions") return reply(res, toolCall({ prompt: "a red panda eating bamboo", caption: "画好了一只小熊猫" }));
+		if (req.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent") {
+			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: bytesToBase64(png) } }] } }] });
+		}
+		return reply(res, { error: { message: `unexpected ${req.url}` } }, 404);
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.deepseek.com", up.url).replace("https://generativelanguage.googleapis.com", up.url);
+
+	const { json, frames } = await trigger({
+		body: ask("嘿Siri帮我画一只小熊猫"),
+		args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test", ImageProvider: "gemini", GeminiKey: "AIza-test" },
+	});
+	assert.equal(json.content, "画好了一只小熊猫");
+	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")));
+
+	const chatReq = up.requests.find(r => r.url === "/v1/chat/completions");
+	assert.equal(chatReq.body.tools.length, 3);
+	assert.equal(chatReq.body.tools[0].function.name, "generate_image");
+	assert.deepEqual(chatReq.body.tools.slice(1), [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
+
+	const drawReq = up.requests.find(r => r.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent");
+	assert.ok(drawReq);
+	assert.equal(drawReq.headers["x-goog-api-key"], "AIza-test");
+});
+
+test("DeepSeek pro 模型对话与 deepseek-flash 创作（撰写）均不带联网工具", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply(COMPOSED)));
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.deepseek.com", up.url);
+
+	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds", DeepSeekModel: "deepseek-v4-pro" } });
+	assert.ok(!("tools" in up.requests[0].body), "deepseek-v4-pro 对话不带联网工具");
+
+	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds" }, body: writeAsk("写个通知") });
+	assert.ok(!("tools" in up.requests[1].body), "deepseek-flash 写作工具撰写不带联网工具");
+});
+
+test("DeepSeek 仅带原生工具时若上游拒收 tools 参数，去掉 tools 重试一次仍正常回答", async t => {
+	const up = await startUpstream((req, res) => (req.body.tools ? reply(res, { error: { message: "Unsupported parameter: tools" } }, 400) : reply(res, openaiReply("离线回答"))));
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.deepseek.com", up.url);
+
+	const { json } = await trigger({ body: ask("搜一下新闻"), args: { Provider: "deepseek", DeepSeekKey: "sk-ds" } });
+	assert.equal(json.content, "离线回答");
+	assert.equal(up.requests.length, 2);
+	assert.ok("tools" in up.requests[0].body);
+	assert.ok(!("tools" in up.requests[1].body));
+	assert.equal(state().ok, 1);
 });

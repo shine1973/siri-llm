@@ -138,7 +138,7 @@ export const resolveImageConfig = args => resolveImage(args);
  * 内置服务商的地址、格式、模型和密钥。
  * @param {string} name PROVIDERS 里的名称
  * @param {(key: string) => string} text 读取参数
- * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty }；失败时 { ok: false, error, provider, label, model }
+ * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, serverTools? }；失败时 { ok: false, error, provider, label, model }
  */
 function resolveBuiltin(name, text) {
 	const preset = PROVIDERS[name];
@@ -158,6 +158,7 @@ function resolveBuiltin(name, text) {
 	if (!model) return failed(`${preset.label} 的模型名称（${preset.arg}Model）没填。`);
 	// 自己部署的中转可能不需要密钥，只有官方服务商必须填
 	if (!key && name !== "relay") return failed(`${preset.label} 的密钥（${preset.arg}Key）没填。`);
+	const serverTools = typeof preset.serverTools === "function" ? preset.serverTools(model) : (preset.serverTools ?? []);
 	return {
 		ok: true,
 		provider: name,
@@ -167,6 +168,7 @@ function resolveBuiltin(name, text) {
 		key,
 		model,
 		vision: typeof preset.vision === "function" ? preset.vision(model) : preset.vision,
+		...(serverTools.length > 0 && { serverTools }),
 		site: name === "relay" ? (/^https?:\/\/[^/]+/i.exec(baseURL)?.[0] ?? "") : preset.site,
 		maxTokensField: preset.maxTokensField,
 		thirdParty: preset.thirdParty === true,
@@ -176,7 +178,7 @@ function resolveBuiltin(name, text) {
 /**
  * 把参数整理成一份可直接用的配置。
  * @param {Record<string, string>} args parseArgument 的结果（再加上设置面板里保存的）
- * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
+ * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, serverTools?, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
  *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；
  *   失败时 { ok: false, error, provider?, label?, model? }（面板和 Siri 里直接显示 error）
  */

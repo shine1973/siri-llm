@@ -1,5 +1,8 @@
 import { customProviderId, parseProviderId } from "./custom.mjs";
 
+/** DeepSeek 原生联网工具（仅 deepseek-flash 支持，由 DeepSeek 服务端自动执行） */
+export const DEEPSEEK_WEB_TOOLS = [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }];
+
 /**
  * 内置服务商表。想再兼容一家，在这里加一行即可（OpenAI 兼容的也可以直接用 relay）。
  *
@@ -7,6 +10,7 @@ import { customProviderId, parseProviderId } from "./custom.mjs";
  * - format "anthropic"：Claude 的 Messages 接口（/messages）
  * - arg：模块参数的前缀，如 Grok → GrokKey / GrokModel
  * - vision：模型能否看图（布尔值或 `(model) => boolean`）。为 false 时，图片会先被换成一句文字说明，避免模型瞎编
+ * - serverTools：数组或 `(model) => object[]`，对话时和画图工具一起放进 `tools`（如 DeepSeek 原生联网与读链接工具）
  * - site：响应里 continue_url 指向的网页（继续对话的入口）
  * - maxTokensField：设置「最多生成多少 token」时用的字段名，默认 max_tokens
  * - image：有画图接口的服务商配置。默认走 OpenAI 风格（/images/generations），若 format 为 "gemini" 则走 Gemini 原生 :generateContent；
@@ -49,7 +53,16 @@ export const PROVIDERS = {
 		site: "https://gemini.google.com",
 		image: { format: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-nano-banana-2.1" },
 	},
-	deepseek: { label: "DeepSeek", arg: "DeepSeek", format: "openai", baseURL: "https://api.deepseek.com/v1", model: "deepseek-flash", vision: model => !/^deepseek-v4-pro\b/i.test(model), site: "https://chat.deepseek.com" },
+	deepseek: {
+		label: "DeepSeek",
+		arg: "DeepSeek",
+		format: "openai",
+		baseURL: "https://api.deepseek.com/v1",
+		model: "deepseek-flash",
+		vision: model => !/^deepseek-v4-pro\b/i.test(model),
+		serverTools: model => (/^deepseek-(?:v4\.1-)?flash\b/i.test(model) ? DEEPSEEK_WEB_TOOLS : []),
+		site: "https://chat.deepseek.com",
+	},
 	// 地址、格式、模型名都由用户在模块参数里填
 	relay: { label: "中转", arg: "Relay", format: "openai", baseURL: "", model: "", vision: true, site: "", image: { model: "" }, thirdParty: true },
 };

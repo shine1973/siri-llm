@@ -64,19 +64,21 @@ function readRequest(raw, headers) {
 }
 
 /**
- * 请求模型。模型或中转不支持工具调用时，去掉工具再试一次（这时只能聊天，不能画图）。
+ * 请求模型。模型或中转不支持工具调用时，去掉工具再试一次（这时只能聊天，不能画图或用服务端原生工具）。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} input 内部消息
  * @param {object[]|undefined} tools 可以让模型调用的工具
  * @param {() => number} left 还剩多少秒
+ * @param {object[]|undefined} [serverTools] 服务商自带的原生工具（如 DeepSeek 联网搜索与读链接）
  * @returns {Promise<{text:string,toolCalls:object[]}>} 模型的回答
  */
-async function askModel(cfg, input, tools, left) {
+async function askModel(cfg, input, tools, left, serverTools) {
+	const hasTools = Boolean(tools?.length || serverTools?.length);
 	try {
-		return await callModel(cfg, input, { tools, timeout: left() });
+		return await callModel(cfg, input, { tools, serverTools, timeout: left() });
 	} catch (error) {
-		if (!tools || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
-		log.warn("模型或中转不支持工具调用，改用普通对话（这样不能画图）");
+		if (!hasTools || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
+		log.warn("模型或中转不支持工具调用，改用普通对话");
 		return callModel(cfg, input, { timeout: left() });
 	}
 }
@@ -154,7 +156,7 @@ async function converse(cfg, messages, started) {
 
 	let reply;
 	try {
-		reply = await askModel(cfg, input, cfg.image?.ok ? [IMAGE_TOOL] : undefined, left);
+		reply = await askModel(cfg, input, cfg.image?.ok ? [IMAGE_TOOL] : undefined, left, cfg.serverTools);
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
