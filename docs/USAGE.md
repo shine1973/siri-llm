@@ -193,7 +193,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 相机的「视觉智能」（对着东西拍一下，问这是什么）也用千问。它和 Siri 发到同一个地址，User-Agent 是 `VisualIntelligence`，`response_configuration_group_id` 是 `siri.visualIntelligenceCamera`；用户消息里只有一张照片，没有文字。要求返回的 JSON 和 Siri 对话一样（`content`、`suggestions`、`summary`）。
 
 - **提示词**：模型能识图，就用视觉智能自己的提示词（内置的：先说明图里主要是什么，有文字就读出来并翻译成中文，简洁、不寒暄，看不清就如实说）。想换，用 `VisionPrompt`，或者设置面板里的「视觉智能提示词」。不带任何工具，也不画图。
-- **要能识图的模型**：Grok、Claude、GPT、Gemini 和中转默认当成能识图的；DeepSeek 不能识图。
+- **要能识图的模型**：Grok、Claude、GPT、Gemini、DeepSeek（`deepseek-flash`）和中转默认当成能识图的；纯文本模型（如 DeepSeek `deepseek-v4-pro`）不能识图。
 - **模型不能识图时**，不去问模型（问了也只会瞎编），直接在回答里说明，并告诉你两条出路：换成能识图的模型，或者在「接管」里关掉视觉智能，让它交给千问。
 - `summary`（标题）取回答的第一句话，去掉 Markdown 符号，最多 20 个字。
 - 响应结束时的 `model` 是 `qwenapp-apple-vqa-siri`，和真实响应一样。真实响应里还带「来源」类的标注事件，模块不模拟。
@@ -268,7 +268,7 @@ iOS 的写作工具里的「撰写」也用千问。它和 Siri 发到同一个�
 模块自带一个「Siri 大模型」Surge 面板（和上面的设置面板是两回事，这个只看状态）：
 
 ```
-对话  DeepSeek · deepseek-chat
+对话  DeepSeek · deepseek-flash
 密钥  sk-d…7890
 余额  ¥110.00
 绘图  未启用

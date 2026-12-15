@@ -282,7 +282,7 @@ test("余额：DeepSeek 打开页面就自动查一次，点「刷新」再查�
 	assert.equal(panel.heroValue("余额"), "¥88.80");
 	assert.equal(panel.tiles()["余额"].value, "¥88.80");
 	assert.equal(panel.tiles()["余额"].note, "在上面可以刷新");
-	assert.equal(panel.heroValue("设置页账号名"), "deepseek-chat · ¥88.80");
+	assert.equal(panel.heroValue("设置页账号名"), "deepseek-flash · ¥88.80");
 
 	panel.button("刷新").click();
 	assert.equal(panel.heroValue("余额"), "查询中……");

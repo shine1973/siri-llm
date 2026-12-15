@@ -173,7 +173,7 @@ test("账号信息脚本（打包后）：账号名换成模型名和余额，id
 		headers: { authorization: `Bearer ${token}` },
 		argument: argString({ Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890" }),
 	});
-	assert.deepEqual(JSON.parse(out.response.body), { id: "1793813883774883824", name: "deepseek-chat · ¥88.80" });
+	assert.deepEqual(JSON.parse(out.response.body), { id: "1793813883774883824", name: "deepseek-flash · ¥88.80" });
 });
 
 test("面板脚本（打包后）：自动刷新不发对话请求，点刷新才测试", async t => {

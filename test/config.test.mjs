@@ -70,7 +70,7 @@ test("resolveConfig：每家官方服务商的接口、格式、是否识图", (
 		claude: ["anthropic", "https://api.anthropic.com/v1", true],
 		openai: ["openai", "https://api.openai.com/v1", true],
 		gemini: ["openai", "https://generativelanguage.googleapis.com/v1beta/openai", true],
-		deepseek: ["openai", "https://api.deepseek.com/v1", false],
+		deepseek: ["openai", "https://api.deepseek.com/v1", true],
 	};
 	const keys = { claude: "ClaudeKey", openai: "OpenAIKey", gemini: "GeminiKey", deepseek: "DeepSeekKey" };
 	for (const [provider, [format, baseURL, vision]] of Object.entries(table)) {
@@ -78,6 +78,8 @@ test("resolveConfig：每家官方服务商的接口、格式、是否识图", (
 		assert.deepEqual([cfg.ok, cfg.format, cfg.baseURL, cfg.vision], [true, format, baseURL, vision], provider);
 	}
 	assert.equal(resolveConfig({ Provider: "gpt", OpenAIKey: "k" }).provider, "openai");
+	assert.equal(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k" }).model, "deepseek-flash");
+	assert.equal(resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", DeepSeekModel: "deepseek-v4-pro" }).vision, false);
 });
 
 test("resolveConfig：Provider 填错时给出可选项；密钥前面多写的 Bearer 会被去掉", () => {

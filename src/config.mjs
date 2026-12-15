@@ -166,7 +166,7 @@ function resolveBuiltin(name, text) {
 		baseURL,
 		key,
 		model,
-		vision: preset.vision,
+		vision: typeof preset.vision === "function" ? preset.vision(model) : preset.vision,
 		site: name === "relay" ? (/^https?:\/\/[^/]+/i.exec(baseURL)?.[0] ?? "") : preset.site,
 		maxTokensField: preset.maxTokensField,
 		thirdParty: preset.thirdParty === true,

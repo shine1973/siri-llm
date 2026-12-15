@@ -6,7 +6,7 @@ import { customProviderId, parseProviderId } from "./custom.mjs";
  * - format "openai"：OpenAI 兼容接口（/chat/completions），绝大多数服务商都是这种
  * - format "anthropic"：Claude 的 Messages 接口（/messages）
  * - arg：模块参数的前缀，如 Grok → GrokKey / GrokModel
- * - vision：模型能否看图。为 false 时，图片会先被换成一句文字说明，避免模型瞎编
+ * - vision：模型能否看图（布尔值或 `(model) => boolean`）。为 false 时，图片会先被换成一句文字说明，避免模型瞎编
  * - site：响应里 continue_url 指向的网页（继续对话的入口）
  * - maxTokensField：设置「最多生成多少 token」时用的字段名，默认 max_tokens
  * - image：有画图接口的服务商配置。默认走 OpenAI 风格（/images/generations），若 format 为 "gemini" 则走 Gemini 原生 :generateContent；
@@ -49,7 +49,7 @@ export const PROVIDERS = {
 		site: "https://gemini.google.com",
 		image: { format: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-nano-banana-2.1" },
 	},
-	deepseek: { label: "DeepSeek", arg: "DeepSeek", format: "openai", baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat", vision: false, site: "https://chat.deepseek.com" },
+	deepseek: { label: "DeepSeek", arg: "DeepSeek", format: "openai", baseURL: "https://api.deepseek.com/v1", model: "deepseek-flash", vision: model => !/^deepseek-v4-pro\b/i.test(model), site: "https://chat.deepseek.com" },
 	// 地址、格式、模型名都由用户在模块参数里填
 	relay: { label: "中转", arg: "Relay", format: "openai", baseURL: "", model: "", vision: true, site: "", image: { model: "" }, thirdParty: true },
 };

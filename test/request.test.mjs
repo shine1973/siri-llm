@@ -96,21 +96,26 @@ test("官方服务商按预设地址请求：Claude（x-api-key，不带 Authori
 	expectSystem(req.body.system, defaultSystemPrompt(false));
 });
 
-test("看图：不识图的 DeepSeek 会收到文字说明，识图的 Gemini 收到图片", async t => {
+test("看图：不识图的 deepseek-v4-pro 会收到文字说明，识图的 deepseek-flash 与 Gemini 收到图片", async t => {
 	const up = await startUpstream((_, res) => reply(res, openaiReply("ok")));
 	t.after(() => up.close());
 	surge.reset();
 	const body = siriBody([IMG, { type: "text", text: "这是什么" }]);
 
 	surge.route = url => url.replace("https://api.deepseek.com", up.url);
-	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d" } });
+	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d", DeepSeekModel: "deepseek-v4-pro" } });
 	assert.equal(up.requests[0].body.messages[1].content, `${IMAGE_NOTICE}\n这是什么`);
 	assert.ok(!JSON.stringify(up.requests[0].body).includes("QUJDRA"), "图片数据不能发给不识图的模型");
 
+	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d" } });
+	assert.equal(up.requests[1].url, "/v1/chat/completions");
+	assert.equal(up.requests[1].body.model, "deepseek-flash");
+	assert.deepEqual(up.requests[1].body.messages[1].content[0], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } });
+
 	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
 	await trigger({ body, args: { Provider: "gemini", GeminiKey: "AIza-g" } });
-	assert.equal(up.requests[1].url, "/v1beta/openai/chat/completions");
-	assert.deepEqual(up.requests[1].body.messages[1].content[0], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } });
+	assert.equal(up.requests[2].url, "/v1beta/openai/chat/completions");
+	assert.deepEqual(up.requests[2].body.messages[1].content[0], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } });
 });
 
 test("配置没填好：不发请求，把原因分行显示在 Siri 里，并记为失败", async () => {
@@ -599,7 +604,7 @@ test("创作请求：不支持识图的服务商，图片换成一句文字说�
 	surge.reset();
 	surge.route = url => url.replace("https://api.deepseek.com", up.url);
 	const body = composeBody([IMG, { type: "text", text: "根据这张图写一段文案" }]);
-	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890" }, body });
+	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890", DeepSeekModel: "deepseek-v4-pro" }, body });
 	const sent = up.requests[0].body.messages[1].content;
 	assert.ok(sent.includes(IMAGE_NOTICE) && sent.includes("根据这张图写一段文案"), sent);
 });
@@ -717,14 +722,29 @@ test("视觉智能：照片后面带文字（追问）时，文字也一起交�
 	]);
 });
 
-test("视觉智能：当前模型不能识图（DeepSeek）时直接说明原因和出路，不去问模型，记为失败", async () => {
+test("视觉智能：当前模型不能识图（deepseek-v4-pro）时直接说明原因和出路，不去问模型，记为失败", async () => {
 	surge.reset();
-	const { json, frames } = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
-	assert.equal(json.content, noVisionText({ label: "DeepSeek", model: "deepseek-chat" }));
-	assert.match(json.content, /^当前的模型不能识图\n服务商：DeepSeek · deepseek-chat\n/);
+	const { json, frames } = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890", DeepSeekModel: "deepseek-v4-pro" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.equal(json.content, noVisionText({ label: "DeepSeek", model: "deepseek-v4-pro" }));
+	assert.match(json.content, /^当前的模型不能识图\n服务商：DeepSeek · deepseek-v4-pro\n/);
 	assert.equal(frames.at(-1).data["session.response.done"].model, SIRI_VISION_MODEL_ID);
 	assert.equal(surge.calls.length, 0, "没有请求任何服务");
 	assert.deepEqual([state().ok ?? 0, state().fail, state().last.feature, state().last.error], [0, 1, "vision", "当前模型不支持识图"]);
+});
+
+test("视觉智能：默认 DeepSeek（deepseek-flash）支持识图，正常发送图片并返回识别结果", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("这是一杯咖啡。")));
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://api.deepseek.com", up.url);
+	const { json } = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.equal(json.content, "这是一杯咖啡。");
+	assert.equal(up.requests[0].url, "/v1/chat/completions");
+	assert.equal(up.requests[0].body.model, "deepseek-flash");
+	assert.deepEqual(up.requests[0].body.messages[1].content, [{ type: "image_url", image_url: { url: IMG.image_url.url } }]);
 });
 
 test("视觉智能：上游报错、模型没写内容，也显示成回答，状态里记为失败", async t => {

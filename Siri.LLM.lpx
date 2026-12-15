@@ -6,7 +6,7 @@
 #!loon_version=3.5.1(978)
 #!homepage=https://github.com/githubdulong/Script/tree/master/BabyBackup/siri-llm
 #!icon=https://raw.githubusercontent.com/githubdulong/Script/master/BabyBackup/icons/siri-llm.png
-#!date=2026-12-15 22:22:50
+#!date=2026-12-15 22:42:56
 
 [Argument]
 Provider = select,"grok","claude","openai","gemini","deepseek","relay",tag=[对话] 现在用哪一家,desc=grok: Grok（xAI）；claude: Claude（Anthropic）；openai: GPT（OpenAI）；gemini: Gemini（Google）；deepseek: DeepSeek；relay: 普通中转（OpenAI 兼容）；想换一家，只改这一项。
@@ -19,7 +19,7 @@ OpenAIModel = input,"gpt-5",tag=[GPT] 模型名称,desc=改成你的账号能用
 GeminiKey = input,"",tag=[Gemini] 密钥,desc=在官方开发者平台创建，网页版的订阅登录不能用。
 GeminiModel = input,"gemini-2.5-flash",tag=[Gemini] 模型名称,desc=改成你的账号能用的模型。
 DeepSeekKey = input,"",tag=[DeepSeek] 密钥,desc=在官方开发者平台创建，网页版的订阅登录不能用。
-DeepSeekModel = input,"deepseek-chat",tag=[DeepSeek] 模型名称,desc=改成你的账号能用的模型。
+DeepSeekModel = input,"deepseek-flash",tag=[DeepSeek] 模型名称,desc=改成你的账号能用的模型。
 RelayURL = input,"",tag=[中转] 地址,desc=写到 /v1 为止，例如 https://example.com/v1。只写域名时会自动补上 /v1。
 RelayKey = input,"",tag=[中转] 密钥,desc=自己搭的中转不需要密钥时可以留空。
 RelayModel = input,"",tag=[中转] 模型名称,desc=按中转给的名称填写，必填。
