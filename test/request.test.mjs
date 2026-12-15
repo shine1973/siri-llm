@@ -4,24 +4,25 @@ import { setInput, surge } from "./surge-global.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { BLANK_REFINEMENTS, DEFAULT_COMPOSE_PROMPT, DEFAULT_REFINEMENTS, composeSystem } from "../src/compose.mjs";
 import { defaultSystemPrompt } from "../src/config.mjs";
-import { IMAGE_HOST, IMAGE_PATH } from "../src/constants.mjs";
+import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
 import { MAX_IMAGE_BYTES } from "../src/image.mjs";
 import { run } from "../src/main.mjs";
 import { run as serveImage } from "../src/serve-image.mjs";
-import { IMAGE_NOTICE, SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
+import { DEFAULT_PROVIDER, DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
+import { IMAGE_GONE, IMAGE_NOTICE, SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { DEFAULT_VISION_PROMPT, noVisionText } from "../src/vision.mjs";
-import { AGENTS, argString, composeBody, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream, visionBody } from "./helpers.mjs";
+import { AGENTS, argString, composeBody, fakeJpeg, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream, visionBody } from "./helpers.mjs";
 
 const IMG = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } };
 const ask = (text = "嘿Siri你好") => siriBody([{ type: "text", text }]);
 const openaiReply = content => ({ choices: [{ message: { role: "assistant", content } }] });
 const toolCall = args => ({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "generate_image", arguments: JSON.stringify(args) } }] } }] });
 
-/** 触发一次请求脚本，返回 $done 的参数与解析好的 Siri 响应；不传 body 时用默认的一句问话，传 undefined 表示「没有请求体」 */
-async function trigger({ args, headers, ...rest }) {
+/** 触发一次请求脚本，返回 $done 的参数与解析好的 Siri 响应；不传 body 时用默认的一句问话，传 undefined 表示「没有请求体」；不传 url 时是第一次提问的地址 */
+async function trigger({ args, headers, url, ...rest }) {
 	const body = "body" in rest ? rest.body : ask();
 	surge.done.length = 0;
-	setInput({ body, argument: argString(args), headers });
+	setInput({ body, argument: argString(args), headers, url });
 	await run();
 	assert.equal(surge.done.length, 1, "$done 必须恰好调用一次");
 	assert.deepEqual(surge.blocked, [], "测试不能访问外网");
@@ -92,30 +93,50 @@ test("官方服务商按预设地址请求：Claude（x-api-key，不带 Authori
 	assert.equal(req.headers["x-api-key"], "sk-ant-9");
 	assert.equal(req.headers["anthropic-version"], "2023-06-01");
 	assert.equal(req.headers.authorization, undefined);
-	assert.equal(req.body.max_tokens, 4096);
+	assert.equal(req.body.max_tokens, 16000);
 	expectSystem(req.body.system, defaultSystemPrompt(false));
 });
 
-test("看图：不识图的 deepseek-v4-pro 会收到文字说明，识图的 deepseek-flash 与 Gemini 收到图片", async t => {
+test("看图：deepseek-flash（开启思考并允许识图）和 Gemini 收到图片，deepseek-v4-pro（关思考且不能识图）收到文字说明", async t => {
 	const up = await startUpstream((_, res) => reply(res, openaiReply("ok")));
-	t.after(() => up.close());
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
 	surge.reset();
 	const body = siriBody([IMG, { type: "text", text: "这是什么" }]);
+	const image = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } };
 
 	surge.route = url => url.replace("https://api.deepseek.com", up.url);
-	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d", DeepSeekModel: "deepseek-v4-pro" } });
-	assert.equal(up.requests[0].body.messages[1].content, `${IMAGE_NOTICE}\n这是什么`);
-	assert.ok(!JSON.stringify(up.requests[0].body).includes("QUJDRA"), "图片数据不能发给不识图的模型");
-
 	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d" } });
-	assert.equal(up.requests[1].url, "/v1/chat/completions");
-	assert.equal(up.requests[1].body.model, "deepseek-flash");
-	assert.deepEqual(up.requests[1].body.messages[1].content[0], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } });
+	assert.equal(up.requests[0].body.model, "deepseek-flash");
+	assert.deepEqual(up.requests[0].body.messages[1].content[0], image);
+	assert.equal(up.requests[0].body.thinking, undefined, "deepseek-flash 不再强关思考");
+
+	await trigger({ body, args: { Provider: "deepseek", DeepSeekKey: "sk-d", DeepSeekModel: "deepseek-v4-pro" } });
+	assert.equal(up.requests[1].body.messages[1].content, `${IMAGE_NOTICE}\n这是什么`);
+	assert.deepEqual(up.requests[1].body.thinking, { type: "disabled" });
+	assert.ok(!JSON.stringify(up.requests[1].body).includes("QUJDRA"), "图片数据不能发给不识图的模型");
 
 	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
 	await trigger({ body, args: { Provider: "gemini", GeminiKey: "AIza-g" } });
 	assert.equal(up.requests[2].url, "/v1beta/openai/chat/completions");
-	assert.deepEqual(up.requests[2].body.messages[1].content[0], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJDRA==" } });
+	assert.equal(up.requests[2].body.model, "gemini-3.5-flash-lite");
+	assert.deepEqual(up.requests[2].body.messages[1].content[0], image);
+});
+
+test("GPT：默认的 gpt-6-luna 带 reasoning_effort none 和画图工具；换成 gpt-6.2-sol 就不带 none", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("ok")));
+	t.after(() => up.close());
+	surge.reset();
+	surge.route = url => url.replace("https://api.openai.com", up.url);
+	const args = { Provider: "openai", OpenAIKey: "sk-o", ImageProvider: "openai" };
+
+	await trigger({ args });
+	assert.deepEqual([up.requests[0].body.model, up.requests[0].body.reasoning_effort, up.requests[0].body.tools?.length], ["gpt-6-luna", "none", 1]);
+
+	await trigger({ args: { ...args, OpenAIModel: "gpt-6.2-sol" } });
+	assert.deepEqual([up.requests[1].body.model, up.requests[1].body.reasoning_effort], ["gpt-6.2-sol", undefined]);
 });
 
 test("配置没填好：不发请求，把原因分行显示在 Siri 里，并记为失败", async () => {
@@ -368,6 +389,50 @@ test("画图：模型调用工具 → 请求画图接口 → 图片存本地 →
 	assert.equal(surge.blocked.length, 0);
 });
 
+/** 内置 Gemini 画图：对话走假中转，画图的 Google 地址改到同一个假服务 */
+const geminiDrawArgs = up => relayArgs(up, { RelayModel: "chat-1", ImageProvider: "gemini", GeminiKey: "AIza-g" });
+const toGoogle = up => {
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	return () => {
+		surge.route = url => url;
+		return up.close();
+	};
+};
+
+test("画图：Gemini 走原生 :generateContent（不再发 /images/generations，那会被转成已下线的 Imagen :predict），Siri 照样收到本地图片", async t => {
+	const jpeg = fakeJpeg(1024, 1024);
+	const up = await startFakeProvider({
+		chat: () => ({ body: toolCall(PENGUIN) }),
+		other: () => ({ body: { candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/jpeg", data: bytesToBase64(jpeg) } }] }, finishReason: "STOP" }] } }),
+	});
+	t.after(toGoogle(up));
+	surge.reset();
+	const { json, frames } = await trigger({ body: ask("嘿Siri让千问画一只小企鹅"), args: geminiDrawArgs(up) });
+
+	const draw = up.requests.filter(r => !r.url.endsWith("/chat/completions"));
+	assert.equal(draw.length, 1);
+	assert.deepEqual([draw[0].method, draw[0].url], ["POST", "/v1beta/models/gemini-nano-banana-3:generateContent"]);
+	assert.equal(draw[0].headers["x-goog-api-key"], "AIza-g");
+	assert.equal(draw[0].headers.authorization, undefined);
+	assert.deepEqual(draw[0].body, { contents: [{ role: "user", parts: [{ text: PENGUIN.prompt }] }], generationConfig: { responseModalities: ["IMAGE"] } });
+
+	assert.match(imageUrlOf(frames), new RegExp(`^https://${IMAGE_HOST.replaceAll(".", "\\.")}${IMAGE_PATH}[0-9a-f]{32}\\.jpg$`));
+	assert.equal(json.content, PENGUIN.caption);
+	assert.deepEqual([state().last.ok, state().last.kind, state().ok], [true, "image", 1]);
+});
+
+test("画图失败：Gemini 只回了文字（没出图）时，原因里带着模型说的话", async t => {
+	const up = await startFakeProvider({
+		chat: () => ({ body: toolCall(PENGUIN) }),
+		other: () => ({ body: { candidates: [{ content: { role: "model", parts: [{ text: "这个内容我不能画" }] }, finishReason: "STOP" }] } }),
+	});
+	t.after(toGoogle(up));
+	surge.reset();
+	const { json } = await trigger({ args: geminiDrawArgs(up) });
+	assert.equal(json.content, "画图失败\n绘图：Gemini · gemini-nano-banana-3\n原因：上游只回了文字，没有出图：这个内容我不能画");
+	assert.deepEqual([state().last.ok, state().last.kind, state().fail], [false, "image", 1]);
+});
+
 test("画图：上游给的是图片网址时，会下载下来再存本地（Siri 拿到的仍是本地地址）", async t => {
 	const png = fakePng(1024, 1024, 100);
 	const holder = {};
@@ -595,7 +660,7 @@ test("创作请求：请求里要求的正文键不是 body 时，返回的 JSON
 	assert.equal(json.article, COMPOSED_BODY);
 });
 
-test("创作请求：不支持识图的服务商，图片换成一句文字说明，模型不会瞎编", async t => {
+test("创作请求：不支持识图的模型，图片换成一句文字说明，模型不会瞎编", async t => {
 	const up = await startFakeProvider({ chat: () => ({ body: openaiReply(COMPOSED) }) });
 	t.after(async () => {
 		surge.route = url => url;
@@ -722,7 +787,7 @@ test("视觉智能：照片后面带文字（追问）时，文字也一起交�
 	]);
 });
 
-test("视觉智能：当前模型不能识图（deepseek-v4-pro）时直接说明原因和出路，不去问模型，记为失败", async () => {
+test("视觉智能：当前模型不能识图（DeepSeek 的 deepseek-v4-pro）时直接说明原因和出路，不去问模型，记为失败", async () => {
 	surge.reset();
 	const { json, frames } = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890", DeepSeekModel: "deepseek-v4-pro" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
 	assert.equal(json.content, noVisionText({ label: "DeepSeek", model: "deepseek-v4-pro" }));
@@ -730,22 +795,6 @@ test("视觉智能：当前模型不能识图（deepseek-v4-pro）时直接说�
 	assert.equal(frames.at(-1).data["session.response.done"].model, SIRI_VISION_MODEL_ID);
 	assert.equal(surge.calls.length, 0, "没有请求任何服务");
 	assert.deepEqual([state().ok ?? 0, state().fail, state().last.feature, state().last.error], [0, 1, "vision", "当前模型不支持识图"]);
-});
-
-test("视觉智能：默认 DeepSeek（deepseek-flash）支持识图，正常发送图片并返回识别结果", async t => {
-	const up = await startUpstream((_, res) => reply(res, openaiReply("这是一杯咖啡。")));
-	t.after(async () => {
-		surge.route = url => url;
-		await up.close();
-	});
-	surge.reset();
-	surge.route = url => url.replace("https://api.deepseek.com", up.url);
-	const { json } = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1234567890" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
-	assert.equal(json.content, "这是一杯咖啡。");
-	assert.equal(up.requests[0].url, "/v1/chat/completions");
-	assert.equal(up.requests[0].body.model, "deepseek-flash");
-	assert.ok(!("tools" in up.requests[0].body), "视觉智能不带搜索或画图工具");
-	assert.deepEqual(up.requests[0].body.messages[1].content, [{ type: "image_url", image_url: { url: IMG.image_url.url } }]);
 });
 
 test("视觉智能：上游报错、模型没写内容，也显示成回答，状态里记为失败", async t => {
@@ -779,28 +828,160 @@ test("日志里按功能标明：对话、创作、视觉；Surge 面板的「�
 	for (const label of ["对话 中转 m-1 成功", "创作 中转 m-1 成功", "视觉 中转 m-1 成功", "写作工具已在设置里关闭，原样放行"]) assert.ok(text.includes(label), `${label}：${text}`);
 });
 
-// ---------- DeepSeek 原生联网与读链接 ----------
+// ---------- 追问：发往 /v1/sessions/<会话号>/responses，请求里只有新的一句话，前文靠模块自己记 ----------
 
-test("DeepSeek 对话（deepseek-flash）：没配画图时也会带上原生联网与读链接工具，能正常解析联网搜索响应", async t => {
-	const up = await startUpstream((_, res) =>
-		reply(
-			res,
-			`\n\n${JSON.stringify({
-				choices: [
-					{
-						finish_reason: "stop",
-						message: {
-							role: "assistant",
-							reasoning_content: "搜索 DeepSeek 官方文档",
-							content: "DeepSeek API 已原生支持网页搜索与链接读取。",
-							annotations: [{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com", title: "DeepSeek Docs", start_index: 0, end_index: 10 } }],
-							server_tool_calls: [{ index: 0, reasoning_content: "", calls: [{ index: 0, type: "deepseek_web_search", kind: "deep_search", status: "completed" }] }],
+const FOLLOW_UP = id => `https://${SIRI_HOST}/v1/sessions/${id}/responses`;
+/** 追问的请求体：和真实抓包同构，input 里只有新的一句话，再加上 previous_choice_id */
+const followUp = (text, choice = "choice_x") => ({ ...ask(text), previous_choice_id: choice });
+const created = frames => frames.find(f => f.event === "session.created")?.data["session.created"].id;
+const choiceOf = frames => frames.find(f => f.event === "session.response.choices[].added").data["session.response.choices[].added"].choice.id;
+/** 发给模型的对话（去掉第一条系统提示词） */
+const talkOf = request => request.body.messages.slice(1);
+const said = (role, content) => ({ role, content });
+const countedReplies = up => (_, res) => reply(res, openaiReply(`第${up().requests.length}次回答`));
+
+test("追问：用会话号取回前文接着聊；追问的响应沿用会话号、不再发 session.created，choice 编号是新的", async t => {
+	const up = await startUpstream(countedReplies(() => up));
+	t.after(() => up.close());
+	surge.reset();
+	const first = await trigger({ args: relayArgs(up) });
+	const session = created(first.frames);
+	assert.match(session, /^sess_/);
+	assert.equal(first.json.content, "第1次回答");
+
+	const second = await trigger({ args: relayArgs(up), url: FOLLOW_UP(session), body: followUp("你是什么模型", choiceOf(first.frames)) });
+	assert.equal(second.json.content, "第2次回答");
+	assert.deepEqual(talkOf(up.requests[1]), [said("user", "你好"), said("assistant", "第1次回答"), said("user", "你是什么模型")]);
+	assert.equal(second.frames[0].event, "session.response.created");
+	assert.equal(created(second.frames), undefined, "追问不再发 session.created");
+	assert.equal(second.frames[0].data["session.response.created"].session_id, session);
+	assert.equal(second.frames.at(-1).data["session.response.done"].session_id, session);
+	assert.notEqual(choiceOf(second.frames), choiceOf(first.frames));
+	assert.equal(second.json.summary, "你是什么模型");
+
+	const third = await trigger({ args: relayArgs(up), url: FOLLOW_UP(session), body: followUp("再说一遍", choiceOf(second.frames)) });
+	assert.equal(third.json.content, "第3次回答");
+	assert.deepEqual(talkOf(up.requests[2]), [said("user", "你好"), said("assistant", "第1次回答"), said("user", "你是什么模型"), said("assistant", "第2次回答"), said("user", "再说一遍")]);
+	assert.deepEqual([state().ok, state().fail], [3, 0]);
+});
+
+test("追问：两段对话互不串；会话号没见过（过期或没存下来）时只按这一句回答，照样沿用会话号，之后能接着聊", async t => {
+	const up = await startUpstream(countedReplies(() => up));
+	t.after(() => up.close());
+	surge.reset();
+	const a = created((await trigger({ args: relayArgs(up), body: ask("甲的问题") })).frames);
+	const b = created((await trigger({ args: relayArgs(up), body: ask("乙的问题") })).frames);
+	assert.notEqual(a, b);
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(a), body: followUp("甲的追问") });
+	assert.deepEqual(talkOf(up.requests[2]), [said("user", "甲的问题"), said("assistant", "第1次回答"), said("user", "甲的追问")]);
+
+	const lost = await trigger({ args: relayArgs(up), url: FOLLOW_UP("sess_never-seen"), body: followUp("你还记得吗") });
+	assert.deepEqual(talkOf(up.requests[3]), [said("user", "你还记得吗")]);
+	assert.equal(lost.frames[0].event, "session.response.created");
+	assert.equal(lost.frames[0].data["session.response.created"].session_id, "sess_never-seen");
+	assert.equal(lost.json.content, "第4次回答");
+
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP("sess_never-seen"), body: followUp("那现在呢") });
+	assert.deepEqual(talkOf(up.requests[4]), [said("user", "你还记得吗"), said("assistant", "第4次回答"), said("user", "那现在呢")]);
+});
+
+test("追问失败的那一轮不进前文：下一次追问接在上一次成功的回答后面", async t => {
+	let broken = false;
+	const up = await startUpstream((_, res) => (broken ? reply(res, { error: { message: "Incorrect API key" } }, 401) : reply(res, openaiReply("好的"))));
+	t.after(() => up.close());
+	surge.reset();
+	const first = await trigger({ args: relayArgs(up) });
+	const session = created(first.frames);
+	broken = true;
+	const bad = await trigger({ args: relayArgs(up), url: FOLLOW_UP(session), body: followUp("第二问", choiceOf(first.frames)) });
+	assert.match(bad.json.content, /^请求失败/);
+	assert.equal(bad.frames[0].data["session.response.created"].session_id, session, "失败的回答也在这个会话里");
+	broken = false;
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(session), body: followUp("第三问", choiceOf(bad.frames)) });
+	assert.deepEqual(talkOf(up.requests.at(-1)), [said("user", "你好"), said("assistant", "好的"), said("user", "第三问")]);
+});
+
+test("追问：之前发过的图片不再带上，只留一句说明；图片数据不会再发给模型，也不会存进本地", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("一只猫")));
+	t.after(() => up.close());
+	surge.reset();
+	const first = await trigger({ args: relayArgs(up), body: siriBody([IMG, { type: "text", text: "这是什么" }]) });
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(created(first.frames)), body: followUp("它几岁了") });
+	assert.deepEqual(talkOf(up.requests[1]), [said("user", `${IMAGE_GONE}\n这是什么`), said("assistant", "一只猫"), said("user", "它几岁了")]);
+	assert.ok(!JSON.stringify(up.requests[1].body).includes("QUJDRA"));
+	assert.ok(!surge.store.get("SiriLLMSessions").includes("QUJDRA"));
+});
+
+test("追问：请求里自己带着之前的回答时，那就是完整的对话，不再重复接前文", async t => {
+	const up = await startUpstream(countedReplies(() => up));
+	t.after(() => up.close());
+	surge.reset();
+	const first = await trigger({ args: relayArgs(up) });
+	const turn = (role, text) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+	const full = { input: [turn("user", "你好"), turn("assistant", "旧回答"), turn("user", "第二问")], previous_choice_id: "choice_x" };
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(created(first.frames)), body: full });
+	assert.deepEqual(talkOf(up.requests[1]), [said("user", "你好"), said("assistant", "旧回答"), said("user", "第二问")]);
+});
+
+test("追问：这一类功能在设置里关掉时原样放行，不调用模型，已存的对话不受影响", async t => {
+	const up = await startUpstream(countedReplies(() => up));
+	t.after(() => up.close());
+	surge.reset();
+	const first = await trigger({ args: relayArgs(up) });
+	const session = created(first.frames);
+	const off = await trigger({ args: relayArgs(up, { EnableChat: "0" }), url: FOLLOW_UP(session), body: followUp("关掉之后的追问") });
+	assert.deepEqual(off.out, {});
+	assert.equal(up.requests.length, 1);
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(session), body: followUp("重新打开") });
+	assert.deepEqual(talkOf(up.requests[1]), [said("user", "你好"), said("assistant", "第1次回答"), said("user", "重新打开")]);
+});
+
+test("追问：存储写不进去时照样回答（只是下一次追问没有前文），不当成脚本出错放行", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply("好的")));
+	t.after(() => up.close());
+	surge.reset();
+	const { write } = globalThis.$persistentStore;
+	globalThis.$persistentStore.write = (data, key) => (key === "SiriLLMSessions" ? false : write(data, key));
+	try {
+		const first = await trigger({ args: relayArgs(up) });
+		assert.equal(first.json.content, "好的");
+		assert.deepEqual(surge.notifications, [], "不弹通知");
+		const next = await trigger({ args: relayArgs(up), url: FOLLOW_UP(created(first.frames)), body: followUp("再问") });
+		assert.equal(next.json.content, "好的");
+		assert.deepEqual(talkOf(up.requests[1]), [said("user", "再问")]);
+	} finally {
+		globalThis.$persistentStore.write = write;
+	}
+});
+
+// ---------- DeepSeek 原生联网、思考模式续聊与 Siri 来源引用卡片 ----------
+
+test("DeepSeek 对话（deepseek-flash）：自动启用原生联网与读链接工具、透传来源卡片，并在追问时完整回传思考内容", async t => {
+	const up = await startUpstream((req, res) => {
+		if (up.requests.length === 1) {
+			return reply(
+				res,
+				`\n\n${JSON.stringify({
+					choices: [
+						{
+							finish_reason: "stop",
+							message: {
+								role: "assistant",
+								reasoning_content: "第一轮联网思考",
+								content: "DeepSeek V4.1-Flash 已原生支持联网搜索。",
+								annotations: [
+									{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com/guides/web_tools/", title: "Web Tools | DeepSeek", start_index: 0, end_index: 10 } },
+								],
+								server_tool_calls: [{ index: 0, reasoning_content: "", calls: [{ index: 0, type: "deepseek_web_search", kind: "deep_search", status: "completed" }] }],
+							},
 						},
-					},
-				],
-			})}`,
-		),
-	);
+					],
+				})}`,
+			);
+		}
+		assert.equal(req.body.messages[2].reasoning_content, "第一轮联网思考", "第二轮追问带着 tools 时必须回传首轮 reasoning_content");
+		return reply(res, { choices: [{ message: { role: "assistant", reasoning_content: "第二轮续聊思考", content: "还可以同时读取网页链接。" } }] });
+	});
 	t.after(async () => {
 		surge.route = url => url;
 		await up.close();
@@ -808,29 +989,43 @@ test("DeepSeek 对话（deepseek-flash）：没配画图时也会带上原生联
 	surge.reset();
 	surge.route = url => url.replace("https://api.deepseek.com", up.url);
 
-	const { json, frames } = await trigger({ body: ask("嘿Siri用千问帮我搜索 DeepSeek"), args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test" } });
-	assert.equal(json.content, "DeepSeek API 已原生支持网页搜索与链接读取。");
-	assert.equal(json.summary, "搜索 DeepSeek");
-	assert.equal(frames.at(-1).event, "session.response.done");
+	const first = await trigger({ body: ask("嘿Siri用千问帮我搜索 DeepSeek"), args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test" } });
+	assert.equal(first.json.content, "DeepSeek V4.1-Flash 已原生支持联网搜索。");
+	assert.deepEqual(up.requests[0].body.tools, DEEPSEEK_WEB_TOOLS);
+	assert.equal(up.requests[0].body.thinking, undefined);
 
-	const [req] = up.requests;
-	assert.equal(req.url, "/v1/chat/completions");
-	assert.equal(req.body.model, "deepseek-flash");
-	assert.equal(req.body.messages[1].content, "搜索 DeepSeek");
-	assert.deepEqual(req.body.tools, [
-		{ type: "deepseek_web_search" },
-		{ type: "deepseek_read_url" },
-	]);
+	const added = first.frames.filter(f => f.event.endsWith("text.annotations[].added")).map(f => f.data["session.response.choices[].items[].message.content[].text.annotations[].added"]);
+	assert.deepEqual(added.map(a => a.annotation.url_citation), [{ index: 0, title: "Web Tools | DeepSeek", url: "https://api-docs.deepseek.com/guides/web_tools/" }]);
+
+	const session = created(first.frames);
+	const second = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test" }, url: FOLLOW_UP(session), body: followUp("还能干嘛", choiceOf(first.frames)) });
+	assert.equal(second.json.content, "还可以同时读取网页链接。");
+	assert.deepEqual(up.requests[1].body.tools, DEEPSEEK_WEB_TOOLS);
 });
 
-test("DeepSeek 对话（deepseek-flash）+ Gemini 画图：tools 同时包含 generate_image 与 DeepSeek 原生联网工具，且画图端到端走通", async t => {
-	const png = fakePng(640, 480, 900);
+test("DeepSeek 对话（deepseek-flash）+ Gemini 画图：tools 同时携带 generate_image 与原生联网工具，画图和追问端到端走通", async t => {
+	const jpeg = fakeJpeg(640, 480);
 	const up = await startUpstream((req, res) => {
-		if (req.url === "/v1/chat/completions") return reply(res, toolCall({ prompt: "a red panda eating bamboo", caption: "画好了一只小熊猫" }));
-		if (req.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent") {
-			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: bytesToBase64(png) } }] } }] });
+		if (req.url === "/v1beta/models/gemini-nano-banana-3:generateContent") {
+			return reply(res, { candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/jpeg", data: bytesToBase64(jpeg) } }] }, finishReason: "STOP" }] });
 		}
-		return reply(res, { error: { message: `unexpected ${req.url}` } }, 404);
+		if (up.requests.length === 1) {
+			return reply(res, {
+				choices: [
+					{
+						finish_reason: "tool_calls",
+						message: {
+							role: "assistant",
+							reasoning_content: "决定画一只小熊猫",
+							content: null,
+							tool_calls: [{ id: "call_1", type: "function", function: { name: "generate_image", arguments: JSON.stringify({ prompt: "a red panda", caption: "画好了一只小熊猫" }) } }],
+						},
+					},
+				],
+			});
+		}
+		assert.equal(req.body.messages[2].reasoning_content, "决定画一只小熊猫", "画图轮之后追问也回传 reasoning_content");
+		return reply(res, { choices: [{ message: { role: "assistant", reasoning_content: "继续对话", content: "已按要求说明。" } }] });
 	});
 	t.after(async () => {
 		surge.route = url => url;
@@ -839,25 +1034,26 @@ test("DeepSeek 对话（deepseek-flash）+ Gemini 画图：tools 同时包含 ge
 	surge.reset();
 	surge.route = url => url.replace("https://api.deepseek.com", up.url).replace("https://generativelanguage.googleapis.com", up.url);
 
-	const { json, frames } = await trigger({
-		body: ask("嘿Siri帮我画一只小熊猫"),
-		args: { Provider: "deepseek", DeepSeekKey: "sk-ds-test", ImageProvider: "gemini", GeminiKey: "AIza-test" },
-	});
-	assert.equal(json.content, "画好了一只小熊猫");
-	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")));
+	const args = { Provider: "deepseek", DeepSeekKey: "sk-ds", ImageProvider: "gemini", GeminiKey: "AIza-g" };
+	const first = await trigger({ body: ask("嘿Siri画一只小熊猫"), args });
+	assert.equal(first.json.content, "画好了一只小熊猫");
+	assert.ok(first.frames.some(f => f.event.endsWith("image_generator_call.completed")));
+	assert.equal(up.requests[0].body.tools.length, 3);
+	assert.equal(up.requests[0].body.tools[0].function.name, "generate_image");
+	assert.deepEqual(up.requests[0].body.tools.slice(1), DEEPSEEK_WEB_TOOLS);
 
-	const chatReq = up.requests.find(r => r.url === "/v1/chat/completions");
-	assert.equal(chatReq.body.tools.length, 3);
-	assert.equal(chatReq.body.tools[0].function.name, "generate_image");
-	assert.deepEqual(chatReq.body.tools.slice(1), [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
-
-	const drawReq = up.requests.find(r => r.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent");
-	assert.ok(drawReq);
-	assert.equal(drawReq.headers["x-goog-api-key"], "AIza-test");
+	const session = created(first.frames);
+	const second = await trigger({ args, url: FOLLOW_UP(session), body: followUp("这是什么动物", choiceOf(first.frames)) });
+	assert.equal(second.json.content, "已按要求说明。");
 });
 
-test("DeepSeek pro 模型对话与 deepseek-flash 创作（撰写）均不带联网工具", async t => {
-	const up = await startUpstream((_, res) => reply(res, openaiReply(COMPOSED)));
+test("DeepSeek pro、创作与视觉智能均不带联网工具；视觉智能也不带画图工具；DeepSeek tools 被拒时退回普通对话", async t => {
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/v1/chat/completions" && req.body.tools && JSON.stringify(req.body.messages).includes("拒收测试")) {
+			return reply(res, { error: { message: "Unsupported parameter: tools" } }, 400);
+		}
+		return reply(res, openaiReply(req.body.messages[1].content.includes?.("写") ? COMPOSED : "正常回答"));
+	});
 	t.after(async () => {
 		surge.route = url => url;
 		await up.close();
@@ -866,25 +1062,16 @@ test("DeepSeek pro 模型对话与 deepseek-flash 创作（撰写）均不带联
 	surge.route = url => url.replace("https://api.deepseek.com", up.url);
 
 	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds", DeepSeekModel: "deepseek-v4-pro" } });
-	assert.ok(!("tools" in up.requests[0].body), "deepseek-v4-pro 对话不带联网工具");
+	assert.equal("tools" in up.requests[0].body, false);
 
-	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds" }, body: writeAsk("写个通知") });
-	assert.ok(!("tools" in up.requests[1].body), "deepseek-flash 写作工具撰写不带联网工具");
-});
+	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds" }, body: writeAsk("写个请假条") });
+	assert.equal("tools" in up.requests[1].body, false);
 
-test("DeepSeek 仅带原生工具时若上游拒收 tools 参数，去掉 tools 重试一次仍正常回答", async t => {
-	const up = await startUpstream((req, res) => (req.body.tools ? reply(res, { error: { message: "Unsupported parameter: tools" } }, 400) : reply(res, openaiReply("离线回答"))));
-	t.after(async () => {
-		surge.route = url => url;
-		await up.close();
-	});
-	surge.reset();
-	surge.route = url => url.replace("https://api.deepseek.com", up.url);
+	await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds", ImageProvider: "grok", GrokKey: "g" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.equal("tools" in up.requests[2].body, false);
 
-	const { json } = await trigger({ body: ask("搜一下新闻"), args: { Provider: "deepseek", DeepSeekKey: "sk-ds" } });
-	assert.equal(json.content, "离线回答");
-	assert.equal(up.requests.length, 2);
-	assert.ok("tools" in up.requests[0].body);
-	assert.ok(!("tools" in up.requests[1].body));
-	assert.equal(state().ok, 1);
+	const fallback = await trigger({ args: { Provider: "deepseek", DeepSeekKey: "sk-ds" }, body: ask("拒收测试") });
+	assert.equal(fallback.json.content, "正常回答");
+	assert.ok("tools" in up.requests[3].body);
+	assert.equal("tools" in up.requests[4].body, false);
 });

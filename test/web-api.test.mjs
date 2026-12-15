@@ -60,7 +60,7 @@ test("state：服务商清单包含每家的默认模型、能不能画图、能
 		["grok", "claude", "openai", "gemini", "deepseek", "relay"],
 	);
 	const by = id => providers.find(item => item.id === id);
-	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", model: "grok-4", relay: false, balance: false, image: { model: "grok-2-image" } });
+	assert.deepEqual(by("grok"), { id: "grok", label: "Grok", arg: "Grok", model: "grok-4.7", relay: false, balance: false, image: { model: "grok-imagine-image-2.0" } });
 	assert.equal(by("deepseek").balance, true);
 	assert.equal(by("deepseek").image, null);
 	assert.equal(by("claude").image, null);
@@ -109,7 +109,7 @@ test("state：绘图配置的问题单独说明，不受对话配置是否完整
 
 	fresh({ Provider: "grok", GrokKey: "xai-abcdefghijkl", ImageProvider: "grok" });
 	view = await api("state");
-	assert.deepEqual(view.config.image, { ok: true, label: "Grok", model: "grok-2-image" });
+	assert.deepEqual(view.config.image, { ok: true, label: "Grok", model: "grok-imagine-image-2.0" });
 
 	fresh({ Provider: "grok", GrokKey: "xai-abcdefghijkl" });
 	assert.equal((await api("state")).config.image, null);
@@ -318,20 +318,6 @@ test("models：给绘图列模型时用绘图服务商的地址和密钥（OpenA
 	assert.deepEqual(await api("models", { target: "image", values: { ImageProvider: "openai" } }), { ok: false, error: "GPT 的密钥没填，画图要用它。" });
 });
 
-test("models：Gemini 绘图列出模型时仍切回 /v1beta/openai/models 并带 Authorization: Bearer", async t => {
-	const up = await listServer(t, ["models/gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image"]);
-	fresh({ Provider: "grok" });
-	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
-	try {
-		const result = await api("models", { target: "image", values: { ImageProvider: "gemini", GeminiKey: "AIza-list-key" } });
-		assert.deepEqual(result, { ok: true, models: ["gemini-3.1-flash-lite-image", "gemini-nano-banana-2.1"], hidden: [] });
-		assert.equal(up.requests[0].url, "/v1beta/openai/models");
-		assert.equal(up.requests[0].headers.authorization, "Bearer AIza-list-key");
-	} finally {
-		surge.route = url => url;
-	}
-});
-
 test("models：上游报错时返回原因；策略来自草稿", async t => {
 	const up = await listServer(t, [], 403);
 	fresh({});
@@ -511,7 +497,7 @@ test("state：接管项清单（名字、说明、识别依据、开没开）；
 	);
 	assert.deepEqual([view.values.EnableChat, view.values.EnableCompose, view.values.EnableVision, view.values.EnableAccount], ["1", "0", "1", "1"]);
 	assert.equal(view.features[0].basis, "请求的 User-Agent 以 VisualIntelligence 开头");
-	assert.equal(view.features[0].on, "打开：由你设置的模型识图并说明。这个模型必须能识图（如 DeepSeek 需用 deepseek-flash，deepseek-v4-pro 不行）。");
+	assert.equal(view.features[0].on, "打开：由你设置的模型识图并说明。这个模型必须能识图。");
 	for (const item of view.features) assert.ok(!(item.arg in view.secrets), "开关不是密钥");
 	assert.equal(view.values.VisionPrompt, "");
 });

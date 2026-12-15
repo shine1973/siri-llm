@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
 import { resolveConfig } from "../src/config.mjs";
 import { IMAGE_TOOL } from "../src/image.mjs";
-import { UpstreamError, buildRequest, callModel, endpoint, failureText, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
+import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, endpoint, extractAnnotations, failureText, fetchWithRetry, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
 import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
 import { describeNow } from "../src/now.mjs";
-import { reply, startUpstream } from "./helpers.mjs";
+import { reply, startUpstream, stubHttp } from "./helpers.mjs";
 
 const text = t => ({ role: "user", parts: [{ type: "text", text: t }] });
 const image = { type: "image", mime: "image/jpeg", data: "QUJD" };
@@ -39,15 +39,18 @@ test("buildRequest（OpenAI 格式）：地址、请求头、没有图片时用�
 test("buildRequest（OpenAI 格式）：有图片时用 content 数组；max tokens 的字段名因服务商而异", () => {
 	const grok = resolveConfig({ GrokKey: "k", MaxTokens: "300" });
 	const gpt = resolveConfig({ Provider: "openai", OpenAIKey: "k", MaxTokens: "300" });
+	const deepseek = resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", MaxTokens: "300" });
 	const messages = [{ role: "user", parts: [image, { type: "text", text: "这是什么" }] }];
-	assert.deepEqual(JSON.parse(buildRequest(grok, "s", messages).body).messages[1].content, [
+	const bodyOf = cfg => JSON.parse(buildRequest(cfg, "s", messages).body);
+	assert.deepEqual(bodyOf(grok).messages[1].content, [
 		{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } },
 		{ type: "text", text: "这是什么" },
 	]);
-	assert.equal(JSON.parse(buildRequest(grok, "s", messages).body).max_tokens, 300);
-	const gptBody = JSON.parse(buildRequest(gpt, "s", messages).body);
-	assert.equal(gptBody.max_completion_tokens, 300);
-	assert.ok(!("max_tokens" in gptBody));
+	assert.equal(bodyOf(deepseek).max_tokens, 300);
+	for (const cfg of [grok, gpt]) {
+		assert.equal(bodyOf(cfg).max_completion_tokens, 300, cfg.provider);
+		assert.ok(!("max_tokens" in bodyOf(cfg)), cfg.provider);
+	}
 });
 
 test("buildRequest：中转可以不带密钥（不发 Authorization）", () => {
@@ -63,7 +66,7 @@ test("buildRequest（Claude 格式）：x-api-key、版本头、默认 max_token
 	assert.ok(!("Authorization" in req.headers));
 	assert.deepEqual(JSON.parse(req.body), {
 		model: "claude-sonnet-5-5",
-		max_tokens: 4096,
+		max_tokens: 16000,
 		system: "系统",
 		messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "QUJD" } }, { type: "text", text: "这是什么" }] }],
 	});
@@ -244,54 +247,181 @@ test("callModel：可以指定系统提示词（写作工具用自己的），�
 	assert.ok(up.requests[2].body.system.startsWith("Claude 用的另一份\n\n当前时间："));
 });
 
-test("buildRequest：serverTools 可以单独发送，也可以和客户端函数工具合并进同一个 tools 数组；都为空时不发 tools", () => {
+const GOOD = { status: 200, headers: { "content-type": "application/json" } };
+const POST = { url: "https://example.com/x", method: "POST", timeout: 30 };
+
+test("fetchWithRetry：连接被对方断开（各种说法）就重发一次，重发的请求和原来的一样，不加 Connection 头", async t => {
+	let failure = "";
+	const seen = stubHttp(t, "post", (_, callback, count) => (count === 1 ? callback(failure) : callback(null, GOOD, "{}")));
+	for (const text of ["Read stream EOF", "read tcp 10.0.0.2:443: connection reset by peer", "Connection reset", "write: broken pipe", "socket hang up", "stream closed", "Unexpected end of stream"]) {
+		failure = text;
+		seen.length = 0;
+		const response = await fetchWithRetry({ ...POST, body: "b" });
+		assert.equal(response.status, 200, text);
+		assert.equal(seen.length, 2, text);
+		assert.equal(seen[1].url, POST.url);
+		assert.equal(seen[1].body, "b");
+		assert.ok(!("Connection" in (seen[1].headers ?? {})), "HTTP/2 上 Connection 是非法的头");
+	}
+});
+
+test("fetchWithRetry：超时、域名解析、证书这类别的错误不重发", async t => {
+	let failure = "";
+	const seen = stubHttp(t, "post", (_, callback) => callback(failure));
+	for (const text of ["HTTP request timeout", "The request timed out.", "DNS lookup failed", "SSL handshake failed", "context deadline exceeded"]) {
+		failure = text;
+		seen.length = 0;
+		await assert.rejects(fetchWithRetry(POST), error => error === text, text);
+		assert.equal(seen.length, 1, text);
+	}
+});
+
+test("fetchWithRetry：剩下的时间不少于 10 秒才重发，重发的超时就是剩下的秒数；最多重发一次", async t => {
+	let alwaysFail = false;
+	const seen = stubHttp(t, "post", (_, callback, count) => (alwaysFail || count === 1 ? callback("Read stream EOF") : callback(null, GOOD, "{}")));
+	const clock = (...times) => () => times.shift();
+	await fetchWithRetry(POST, clock(0, 20_000));
+	assert.deepEqual(
+		seen.map(options => options.timeout),
+		[30, 10],
+		"刚好剩 10 秒：重发",
+	);
+
+	seen.length = 0;
+	await assert.rejects(fetchWithRetry(POST, clock(0, 20_001)), error => error === "Read stream EOF");
+	assert.equal(seen.length, 1, "剩不到 10 秒：不重发");
+
+	seen.length = 0;
+	alwaysFail = true;
+	await assert.rejects(fetchWithRetry(POST), error => error === "Read stream EOF");
+	assert.equal(seen.length, 2, "重发之后还失败，就把错误交出去，不再重发");
+});
+
+test("callModel：连接被断开会自动重发一次；剩下的时间不够就直接报错", async t => {
+	const seen = stubHttp(t, "post", (_, callback, count) => (count === 1 ? callback("Read stream EOF") : callback(null, GOOD, JSON.stringify({ choices: [{ message: { content: "重试成功" } }] }))));
+	const cfg = relay({ RelayURL: "https://example.com/v1", Timeout: "30" });
+	assert.equal((await callModel(cfg, [text("ping")])).text, "重试成功");
+	assert.equal(seen.length, 2);
+
+	seen.length = 0;
+	await assert.rejects(callModel(cfg, [text("ping")], { timeout: 5 }), /连不上模型服务：Read stream EOF/);
+	assert.equal(seen.length, 1);
+});
+
+test("buildRequest：serverTools 单独或与客户端工具合并进 tools，DeepSeek 多轮回传 reasoning_content；别家与关思考模型不加", () => {
 	const ds = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds" });
 	const onlyServer = JSON.parse(buildRequest(ds, "s", [text("搜索 DeepSeek")], { serverTools: ds.serverTools }).body);
 	assert.deepEqual(onlyServer.tools, DEEPSEEK_WEB_TOOLS);
 
-	const merged = JSON.parse(buildRequest(ds, "s", [text("查一下再画图")], { tools: [IMAGE_TOOL], serverTools: ds.serverTools }).body);
-	assert.deepEqual(merged.tools, [
-		{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } },
-		...DEEPSEEK_WEB_TOOLS,
-	]);
+	const history = [text("第一问"), { role: "assistant", parts: [{ type: "text", text: "第一答" }], reasoning: "思考过程" }, text("追问")];
+	const merged = JSON.parse(buildRequest(ds, "s", history, { tools: [IMAGE_TOOL], serverTools: ds.serverTools }).body);
+	assert.deepEqual(merged.tools, [{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } }, ...DEEPSEEK_WEB_TOOLS]);
+	assert.equal(merged.messages[2].reasoning_content, "思考过程");
+
+	const missingReasoning = [text("q"), { role: "assistant", parts: [{ type: "text", text: "a" }] }, text("q2")];
+	const filled = JSON.parse(buildRequest(ds, "s", missingReasoning, { serverTools: ds.serverTools }).body);
+	assert.equal(filled.messages[2].reasoning_content, "", "开启思考且带 tools 时缺省补空串防止 400");
+
+	const pro = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds", DeepSeekModel: "deepseek-v4-pro" });
+	const proReq = JSON.parse(buildRequest(pro, "s", missingReasoning, { tools: [IMAGE_TOOL] }).body);
+	assert.equal("reasoning_content" in proReq.messages[2], false, "deepseek-v4-pro 关闭思考不补 reasoning_content");
+
+	const grok = resolveConfig({ Provider: "grok", GrokKey: "g" });
+	const grokReq = JSON.parse(buildRequest(grok, "s", history).body);
+	assert.equal("reasoning_content" in grokReq.messages[2], false);
 
 	const empty = JSON.parse(buildRequest(ds, "s", [text("你好")], { tools: [], serverTools: [] }).body);
-	assert.ok(!("tools" in empty));
+	assert.equal("tools" in empty, false);
 });
 
-test("parseResponse：DeepSeek 原生联网响应（前置换行保活、reasoning_content、server_tool_calls、annotations，以及混合画图工具或 200 内嵌报错）", () => {
-	const webReply = `\n\n${JSON.stringify({
+test("extractAnnotations / parseResponse：统一提取各格式网址引用并去重、过滤非法链接，保留 DeepSeek 思考内容与前置保活", () => {
+	// DeepSeek Chat Completions（含前置换行保活、reasoning_content、server_tool_calls、annotations）
+	const dsBody = `\n\n${JSON.stringify({
 		choices: [
 			{
 				finish_reason: "stop",
 				message: {
 					role: "assistant",
-					reasoning_content: "先搜索 DeepSeek 最新动态",
-					content: "DeepSeek V4.1-Flash 支持原生联网搜索与读链接。",
-					annotations: [{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com", title: "DeepSeek Docs", start_index: 0, end_index: 12 } }],
-					server_tool_calls: [{ index: 0, reasoning_content: "", calls: [{ index: 0, type: "deepseek_web_search", kind: "search", status: "completed" }] }],
+					reasoning_content: "先检索官方发布记录",
+					content: "DeepSeek V4.1 支持原生搜索。",
+					annotations: [
+						{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com/a", title: "  DeepSeek \n 文档  ", start_index: 0, end_index: 10 } },
+						{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com/a", title: "重复URL应去掉" } },
+						{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com/b", title: "" } },
+						{ type: "url_citation", url_citation: { url: "ftp://invalid.test/x", title: "非http" } },
+					],
+					server_tool_calls: [{ index: 0, calls: [{ index: 0, type: "deepseek_web_search", status: "completed" }] }],
 				},
 			},
 		],
 	})}`;
-	assert.deepEqual(parseResponse(200, webReply), { text: "DeepSeek V4.1-Flash 支持原生联网搜索与读链接。", toolCalls: [] });
+	assert.deepEqual(parseResponse(200, dsBody), {
+		text: "DeepSeek V4.1 支持原生搜索。",
+		toolCalls: [],
+		reasoning: "先检索官方发布记录",
+		annotations: [
+			{ type: "url_citation", url_citation: { index: 0, title: "DeepSeek 文档", url: "https://api-docs.deepseek.com/a" } },
+			{ type: "url_citation", url_citation: { index: 1, title: "https://api-docs.deepseek.com/b", url: "https://api-docs.deepseek.com/b" } },
+		],
+	});
 
+	// OpenAI Responses API 扁平 url_citation
+	const resp = parseResponse(
+		200,
+		JSON.stringify({
+			output: [
+				{
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: "参考", annotations: [{ type: "url_citation", url: "https://openai.com/news", title: "OpenAI News" }] }],
+				},
+			],
+		}),
+	);
+	assert.deepEqual(resp.annotations, [{ type: "url_citation", url_citation: { index: 0, title: "OpenAI News", url: "https://openai.com/news" } }]);
+
+	// Anthropic Messages + 顶层 citations 字符串数组
+	const anth = parseResponse(
+		200,
+		JSON.stringify({
+			type: "message",
+			content: [{ type: "text", text: "来自 Claude", citations: [{ type: "web_search_result_location", url: "https://anthropic.com/a", title: "Anthropic" }] }],
+			citations: ["https://perplexity.ai/x", "https://anthropic.com/a"],
+		}),
+	);
+	assert.deepEqual(anth.annotations, [
+		{ type: "url_citation", url_citation: { index: 0, title: "Anthropic", url: "https://anthropic.com/a" } },
+		{ type: "url_citation", url_citation: { index: 1, title: "https://perplexity.ai/x", url: "https://perplexity.ai/x" } },
+	]);
+
+	// 上限 MAX_CITATIONS
+	const many = extractAnnotations({ citations: Array.from({ length: MAX_CITATIONS + 5 }, (_, i) => `https://example.com/${i}`) });
+	assert.equal(many.length, MAX_CITATIONS);
+
+	// 强行流式 SSE 回退时也能聚合引用与思考内容
+	const sse = [
+		'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"答"}}',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"citations_delta","citation":{"url":"https://docs.test/1","title":"引用1"}}}',
+		"data: [DONE]",
+		"",
+	].join("\n\n");
+	assert.deepEqual(parseResponse(200, sse), { text: "答", toolCalls: [], annotations: [{ type: "url_citation", url_citation: { index: 0, title: "引用1", url: "https://docs.test/1" } }] });
+
+	// 混合 server_tool_calls + generate_image 与 200 内嵌 error
 	const mixed = JSON.stringify({
 		choices: [
 			{
 				finish_reason: "tool_calls",
 				message: {
 					role: "assistant",
-					reasoning_content: "查完资料后决定画图",
+					reasoning_content: "画图思路",
 					content: null,
 					server_tool_calls: [{ index: 0, calls: [{ index: 0, type: "deepseek_web_search", status: "completed" }] }],
-					tool_calls: [{ id: "call_1", type: "function", function: { name: "generate_image", arguments: JSON.stringify({ prompt: "a blue whale", caption: "蓝鲸" }) } }],
+					tool_calls: [{ id: "call_1", type: "function", function: { name: "generate_image", arguments: JSON.stringify({ prompt: "a crane", caption: "仙鹤" }) } }],
 				},
 			},
 		],
 	});
-	assert.deepEqual(parseResponse(200, mixed), { text: "", toolCalls: [{ name: "generate_image", arguments: { prompt: "a blue whale", caption: "蓝鲸" } }] });
-
-	const inlineError = `\n${JSON.stringify({ error: { type: "api_error", message: "The model failed to generate a complete response." }, usage: { input_tokens: 10 } })}`;
-	assert.throws(() => parseResponse(200, inlineError), /上游报错：The model failed to generate a complete response/);
+	assert.deepEqual(parseResponse(200, mixed), { text: "", toolCalls: [{ name: "generate_image", arguments: { prompt: "a crane", caption: "仙鹤" } }], reasoning: "画图思路" });
+	assert.throws(() => parseResponse(200, `\n${JSON.stringify({ error: { message: "midstream failed" } })}`), /上游报错：midstream failed/);
 });

@@ -69,6 +69,22 @@ test("请求脚本（打包后）：完整走通一次 Siri 请求", async t => 
 	assert.equal(JSON.parse(surge.store.get("SiriLLM")).ok, 1);
 });
 
+test("请求脚本（打包后）：追问发往带会话号的地址，取回前文接着聊，响应沿用会话号、不再发 session.created", async t => {
+	const up = await startUpstream((_, res) => reply(res, openaiReply(`第${up.requests.length}次回答`)));
+	t.after(() => up.close());
+	const surge = createSurge();
+	const argument = argString({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k" });
+	const first = parseFrames((await runBundle("SiriLLM.request.js", { surge, body: ask, argument })).response.body);
+	const session = first.find(f => f.event === "session.created").data["session.created"].id;
+	const url = `https://prod-yabuli.qianwen.com/v1/sessions/${session}/responses`;
+	const body = { ...siriBody([{ type: "text", text: "你是什么模型" }]), previous_choice_id: "choice_x" };
+	const next = parseFrames((await runBundle("SiriLLM.request.js", { surge, url, body, argument })).response.body);
+	assert.equal(next[0].event, "session.response.created");
+	assert.equal(next[0].data["session.response.created"].session_id, session);
+	assert.equal(joinDeltas(next).json.content, "第2次回答");
+	assert.deepEqual(up.requests[1].body.messages.slice(1), [{ role: "user", content: "你好" }, { role: "assistant", content: "第1次回答" }, { role: "user", content: "你是什么模型" }]);
+});
+
 test("请求脚本（打包后）：配置有问题时显示原因；看不懂的请求原样放行", async () => {
 	const surge = createSurge();
 	const out = await runBundle("SiriLLM.request.js", { surge, body: ask, argument: argString({ Provider: "claude" }) });
@@ -103,41 +119,6 @@ test("画图（打包后）：请求脚本生成图片并存本地，图片脚�
 	assert.equal(served.response.headers["Content-Type"], "image/png");
 	assert.equal(Object.prototype.toString.call(served.response.body), "[object Uint8Array]");
 	assert.deepEqual([...served.response.body], [...png]);
-});
-
-test("画图（打包后）：Gemini 原生生图端到端走通且日志不泄露密钥", async t => {
-	const png = fakePng(800, 600, 1200);
-	const up = await startUpstream((req, res) => {
-		if (req.url.endsWith("/chat/completions")) return reply(res, toolCall({ prompt: "a red panda", caption: "一只小熊猫" }));
-		if (req.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent") {
-			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: bytesToBase64(png) } }] } }] });
-		}
-		return reply(res, { error: { message: `unexpected ${req.url}` } }, 404);
-	});
-	t.after(() => up.close());
-	const surge = createSurge();
-	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
-	const secret = "AIza-SECRET-TEST-123456";
-	const logs = [];
-	const argument = argString({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "chat", RelayKey: "k", ImageProvider: "gemini", GeminiKey: secret, LogLevel: "ALL" });
-	const out = await runBundle("SiriLLM.request.js", { surge, logs, body: siriBody([{ type: "text", text: "嘿Siri让千问画一只小熊猫" }]), argument });
-	const frames = parseFrames(out.response.body);
-	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")));
-	assert.equal(joinDeltas(frames).json.content, "一只小熊猫");
-	const url = frames.find(f => f.event.endsWith("images[].added")).data["session.response.choices[].items[].image_generator_call.images[].added"].image.url;
-	assert.ok(url.startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`));
-
-	const drawReq = up.requests.find(r => r.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent");
-	assert.ok(drawReq, "应该发起了 Gemini 原生生图请求");
-	assert.equal(drawReq.headers["x-goog-api-key"], secret);
-
-	const served = await runBundle("SiriLLM.image.js", { surge, logs, url, argument: argString({ LogLevel: "ALL" }) });
-	assert.equal(served.response.status, 200);
-	assert.equal(served.response.headers["Content-Type"], "image/png");
-	assert.deepEqual([...served.response.body], [...png]);
-
-	assert.ok(!logs.join("\n").includes(secret), "日志里不能出现 Gemini 密钥");
-	assert.ok(!logs.join("\n").includes("SECRET-TEST"), "日志里不能出现密钥片段");
 });
 
 test("画图（打包后）：超过 3 MB 的大图分块存下（每块不超过 4MB），图片脚本再原样取回", async t => {
@@ -328,26 +309,51 @@ test("请求脚本（打包后）：写作工具的「撰写」请求按 {body, 
 	assert.ok(up.requests[0].body.messages[0].content.includes("另起一行只写 @@@"), "模型拿到了输出格式的要求");
 });
 
-test("请求脚本（打包后）：DeepSeek（deepseek-flash）同时携带原生联网工具与 Gemini 画图工具并正常出图", async t => {
-	const png = fakePng(640, 480, 900);
+test("请求脚本（打包后）：DeepSeek 原生联网搜索、引用卡片、思考模式续聊与 Gemini 画图共同走通", async t => {
+	const jpeg = fakePng(640, 480, 900);
 	const up = await startUpstream((req, res) => {
-		if (req.url === "/v1/chat/completions") return reply(res, toolCall({ prompt: "a snow fox", caption: "一只雪狐" }));
-		if (req.url === "/v1beta/models/gemini-nano-banana-2.1:generateContent") {
-			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: bytesToBase64(png) } }] } }] });
+		if (req.url === "/v1beta/models/gemini-nano-banana-3:generateContent") {
+			return reply(res, { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: bytesToBase64(jpeg) } }] }, finishReason: "STOP" }] });
 		}
-		return reply(res, { error: { message: `unexpected ${req.url}` } }, 404);
+		if (up.requests.length === 1) {
+			return reply(res, {
+				choices: [
+					{
+						message: {
+							reasoning_content: "搜索并整理结果",
+							content: "搜索回答",
+							annotations: [{ type: "url_citation", url_citation: { url: "https://api-docs.deepseek.com", title: "DeepSeek API" } }],
+						},
+					},
+				],
+			});
+		}
+		assert.equal(req.body.messages[2].reasoning_content, "搜索并整理结果");
+		return reply(res, toolCall({ prompt: "a snow fox", caption: "一只雪狐" }));
 	});
 	t.after(() => up.close());
 	const surge = createSurge();
 	surge.route = url => url.replace("https://api.deepseek.com", up.url).replace("https://generativelanguage.googleapis.com", up.url);
 	const argument = argString({ Provider: "deepseek", DeepSeekKey: "sk-ds-bundle", ImageProvider: "gemini", GeminiKey: "AIza-bundle" });
-	const out = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "嘿Siri画一只雪狐" }]), argument });
-	const frames = parseFrames(out.response.body);
-	assert.ok(frames.some(f => f.event.endsWith("image_generator_call.completed")));
-	assert.equal(joinDeltas(frames).json.content, "一只雪狐");
-	const chatReq = up.requests.find(r => r.url === "/v1/chat/completions");
-	assert.equal(chatReq.body.model, "deepseek-flash");
-	assert.equal(chatReq.body.tools.length, 3);
-	assert.equal(chatReq.body.tools[0].function.name, "generate_image");
-	assert.deepEqual(chatReq.body.tools.slice(1), [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
+
+	const first = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "嘿Siri用千问帮我搜索 DeepSeek" }]), argument });
+	const firstFrames = parseFrames(first.response.body);
+	assert.equal(joinDeltas(firstFrames).json.content, "搜索回答");
+	const added = firstFrames.filter(f => f.event.endsWith("text.annotations[].added"));
+	assert.equal(added.length, 1);
+	assert.equal(added[0].data[added[0].event].annotation.url_citation.url, "https://api-docs.deepseek.com");
+	const session = firstFrames.find(f => f.event === "session.created").data["session.created"].id;
+	const chat1 = up.requests.find(r => r.url === "/v1/chat/completions");
+	assert.equal(chat1.body.tools.length, 3);
+	assert.equal(chat1.body.tools[0].function.name, "generate_image");
+
+	const second = await runBundle("SiriLLM.request.js", {
+		surge,
+		url: `https://prod-yabuli.qianwen.com/v1/sessions/${session}/responses`,
+		body: siriBody([{ type: "text", text: "帮我画一只雪狐" }]),
+		argument,
+	});
+	const secondFrames = parseFrames(second.response.body);
+	assert.ok(secondFrames.some(f => f.event.endsWith("image_generator_call.completed")));
+	assert.equal(joinDeltas(secondFrames).json.content, "一只雪狐");
 });

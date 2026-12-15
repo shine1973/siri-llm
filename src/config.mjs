@@ -2,7 +2,7 @@ import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
 import { customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName } from "./providers.mjs";
-import { normalizeRelayURL } from "./urls.mjs";
+import { isGeminiURL, normalizeRelayURL } from "./urls.mjs";
 
 export { normalizeRelayURL };
 
@@ -48,19 +48,35 @@ const clean = value => {
 	return /^\{\{\{.*\}\}\}$/.test(text) ? "" : text;
 };
 
+/** 对象形式的参数：值清理成文字，开关的 true / false 变成 1 / 0（同 Surge 参数表里开关的写法） */
+const fromObject = object => Object.fromEntries(Object.entries(object).map(([key, value]) => [key, clean(typeof value === "boolean" ? Number(value) : value)]));
+
+/** Stash 把参数打成 JSON 文本：{"Provider":"grok","EnableChat":true,…}；不是 JSON 对象返回 null */
+function jsonObject(text) {
+	if (!text.trimStart().startsWith("{")) return null;
+	try {
+		const value = JSON.parse(text);
+		return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * 解析脚本收到的 `$argument`。
  * 为什么不用 util 的 qs.parse：它会截断含 = 的值，遇到单独的 % 还会抛错，见 src/deps.mjs。
- * @param {string|Record<string, unknown>|undefined} raw Surge 传来的字符串，或 Loon 的对象形式
+ * @param {string|Record<string, unknown>|undefined} raw Surge 传来的字符串、Stash 的 JSON 文本，或 Loon 的对象形式
  * @returns {Record<string, string>} 参数名 → 值
  */
 export function parseArgument(raw) {
-	if (raw && typeof raw === "object") return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, clean(value)]));
+	if (raw && typeof raw === "object") return fromObject(raw);
 	const text = typeof raw === "string" ? raw : "";
+	const json = jsonObject(text);
+	if (json) return fromObject(json);
 	const result = {};
 	for (const match of text.matchAll(PAIR)) result[match[1]] = clean(match[2]);
-	// 没有引号的写法（如在脚本编辑器里手动试跑）：a=1&b=2
-	if (text && Object.keys(result).length === 0) {
+	// 没有引号的写法（如在脚本编辑器里手动试跑）：a=1&b=2；像 JSON 又解不开的（Stash 没把参数代进去）不拆
+	if (text && Object.keys(result).length === 0 && !text.trimStart().startsWith("{")) {
 		for (const part of text.split("&")) {
 			const index = part.indexOf("=");
 			if (index > 0) result[part.slice(0, index).trim()] = clean(part.slice(index + 1));
@@ -72,10 +88,13 @@ export function parseArgument(raw) {
 /** 能画图的内置服务商名称（自定义服务商另算：OpenAI 兼容和 Responses 格式的都能画图） */
 export const IMAGE_PROVIDERS = Object.keys(PROVIDERS).filter(name => PROVIDERS[name].image);
 
+/** Imagen 已从 Gemini API 下线，发过去只会 404；Google 的地址配了 imagen 模型时，直接说明该换什么 */
+const imagenGone = (baseURL, model) => (isGeminiURL(baseURL) && /^(?:models\/)?imagen/i.test(model) ? "Imagen 系列已经从 Gemini API 下线，请把绘图模型（ImageModel）改成 gemini-nano-banana-3。" : "");
+
 /**
  * 整理画图配置。画图和对话共用同一家的密钥，所以只需要再选「谁来画」和模型名。
  * @param {Record<string, string>} args 参数
- * @returns {null|{ok:true,provider:string,label:string,format:string,baseURL:string,key:string,model:string,extra:object,userAgent?:string,headers?:object}|{ok:false,error:string}} null 表示没开画图
+ * @returns {null|{ok:true,provider:string,label:string,baseURL:string,key:string,model:string,extra:object,userAgent?:string,headers?:object}|{ok:false,error:string}} null 表示没开画图
  */
 function resolveImage(args) {
 	const text = key => args[key] ?? "";
@@ -87,22 +106,23 @@ function resolveImage(args) {
 	const preset = name && PROVIDERS[name];
 	if (!preset?.image) return { ok: false, error: `ImageProvider 填得不对（${raw}）。可以填：${IMAGE_PROVIDERS.join("、")}，留空表示不画图。` };
 
-	const imageFormat = preset.image.format ?? "openai";
 	const model = text("ImageModel") || preset.image.model;
 	const key = text(`${preset.arg}Key`).replace(/^Bearer\s+/i, "");
-	const baseURL = name === "relay" ? normalizeRelayURL(text("RelayURL")) : (preset.image.baseURL ?? preset.baseURL);
+	const baseURL = name === "relay" ? normalizeRelayURL(text("RelayURL")) : preset.baseURL;
 	const failed = error => ({ ok: false, error, label: preset.label });
 	if (!baseURL) return failed("画图用的中转地址（RelayURL）没填，或不是以 http:// 或 https:// 开头。");
 	if (!model) return failed("画图的模型名称（ImageModel）没填。");
+	const gone = imagenGone(baseURL, model);
+	if (gone) return failed(gone);
 	if (!key && name !== "relay") return failed(`${preset.label} 的密钥（${preset.arg}Key）没填，画图要用它。`);
-	return { ok: true, provider: name, label: preset.label, format: imageFormat, baseURL, key, model, extra: preset.image.body?.(model) ?? {} };
+	return { ok: true, provider: name, label: preset.label, baseURL, key, model, extra: preset.image.body?.(model) ?? {} };
 }
 
 /**
  * 用自定义服务商画图：地址、密钥、请求头用它自己的，模型名取 ImageModel。
  * @param {Record<string, string>} args 参数
  * @param {string} id 自定义服务商的编号
- * @returns {{ok:true,provider:string,label:string,format:string,baseURL:string,key:string,model:string,extra:object,userAgent?:string,headers?:object}|{ok:false,error:string,label:string}} 画图配置
+ * @returns {{ok:true,provider:string,label:string,baseURL:string,key:string,model:string,extra:object,userAgent?:string,headers?:object}|{ok:false,error:string,label:string}} 画图配置
  */
 function resolveCustomImage(args, id) {
 	const profile = readCustom(args, id);
@@ -113,11 +133,12 @@ function resolveCustomImage(args, id) {
 	if (!baseURL) return failed(`${profile.name} 的地址没填，或不是以 http:// 或 https:// 开头。`);
 	const model = (args.ImageModel ?? "").trim();
 	if (!model) return failed("画图的模型名称（ImageModel）没填。");
+	const gone = imagenGone(baseURL, model);
+	if (gone) return failed(gone);
 	return {
 		ok: true,
 		provider: customProviderId(id),
 		label: profile.name,
-		format: "openai",
 		baseURL,
 		key: profile.key,
 		model,
@@ -138,13 +159,14 @@ export const resolveImageConfig = args => resolveImage(args);
  * 内置服务商的地址、格式、模型和密钥。
  * @param {string} name PROVIDERS 里的名称
  * @param {(key: string) => string} text 读取参数
- * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, serverTools? }；失败时 { ok: false, error, provider, label, model }
+ * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, site, maxTokensField, thirdParty, serverTools?, preserveReasoning? }（预设带 body 时还有 body）；失败时 { ok: false, error, provider, label, model }
  */
 function resolveBuiltin(name, text) {
 	const preset = PROVIDERS[name];
 	const model = text(`${preset.arg}Model`) || preset.model;
 	const key = text(`${preset.arg}Key`).replace(/^Bearer\s+/i, "");
 	const failed = error => ({ ok: false, error, provider: name, label: preset.label, model });
+	const body = preset.body?.(model) ?? {};
 
 	let baseURL = preset.baseURL;
 	let format = preset.format;
@@ -167,18 +189,20 @@ function resolveBuiltin(name, text) {
 		baseURL,
 		key,
 		model,
-		vision: typeof preset.vision === "function" ? preset.vision(model) : preset.vision,
+		vision: preset.vision && !preset.textOnly?.test(model),
 		...(serverTools.length > 0 && { serverTools }),
+		...(preset.preserveReasoning === true && { preserveReasoning: true }),
 		site: name === "relay" ? (/^https?:\/\/[^/]+/i.exec(baseURL)?.[0] ?? "") : preset.site,
 		maxTokensField: preset.maxTokensField,
 		thirdParty: preset.thirdParty === true,
+		...(Object.keys(body).length > 0 && { body }),
 	};
 }
 
 /**
  * 把参数整理成一份可直接用的配置。
  * @param {Record<string, string>} args parseArgument 的结果（再加上设置面板里保存的）
- * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, serverTools?, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
+ * @returns {object} 成功时 { ok: true, provider, label, format, baseURL, key, model, vision, serverTools?, preserveReasoning?, site, maxTokensField, thirdParty, maxTokens, timeout, policy, system, composePrompt, visionPrompt, image, accountText }，
  *   自定义服务商还可能有 apiVersion（Azure）、userAgent、headers、body；
  *   失败时 { ok: false, error, provider?, label?, model? }（面板和 Siri 里直接显示 error）
  */

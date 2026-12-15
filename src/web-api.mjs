@@ -226,9 +226,8 @@ async function models({ values, target }) {
 		const image = resolveImageConfig(args);
 		if (!image) return { ok: false, error: "还没有选绘图的服务商。" };
 		if (!image.ok) return { ok: false, error: plain(image.error) };
-		// 列出模型始终走 OpenAI 兼容端点（Gemini 生图本身使用 /v1beta，列模型仍切回 /v1beta/openai）
-		const modelsBaseURL = image.format === "gemini" ? (PROVIDERS[image.provider]?.baseURL ?? image.baseURL) : image.baseURL;
-		source = { ...image, baseURL: modelsBaseURL, format: "openai", ...(args.Policy && { policy: args.Policy }) };
+		// 画图接口是 OpenAI 风格的，列模型也用 OpenAI 的写法
+		source = { ...image, format: "openai", ...(args.Policy && { policy: args.Policy }) };
 	} else {
 		source = resolveConfig(args);
 		if (!source.ok) return { ok: false, error: plain(source.error) };
