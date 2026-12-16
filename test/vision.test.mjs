@@ -8,6 +8,7 @@ test("内置视觉智能提示词：先说图里是什么、读出文字并翻�
 	assert.match(DEFAULT_VISION_PROMPT, /先说明图里主要是什么/);
 	assert.match(DEFAULT_VISION_PROMPT, /图里有文字就读出来/);
 	assert.match(DEFAULT_VISION_PROMPT, /中文翻译/);
+	assert.match(DEFAULT_VISION_PROMPT, /接着提问/);
 	assert.match(DEFAULT_VISION_PROMPT, /不要寒暄/);
 	assert.match(DEFAULT_VISION_PROMPT, /不要使用 emoji/);
 	assert.match(DEFAULT_VISION_PROMPT, /不要编造/);
@@ -19,7 +20,7 @@ test("noVisionText：说明当前模型不能识图、给出两条出路（换�
 	assert.deepEqual(text.split("\n"), [
 		"当前的模型不能识图",
 		"服务商：DeepSeek · deepseek-v4-pro",
-		"视觉智能需要能识图的模型，Grok、Claude、GPT、Gemini 和 DeepSeek 的 deepseek-flash 都可以。",
+		"视觉智能需要能识图的模型，Grok、Claude、ChatGPT、Gemini 和 DeepSeek 的 deepseek-flash 都可以。",
 		"也可以在设置面板的「接管」里关掉「视觉智能」，让它交给千问。",
 	]);
 });

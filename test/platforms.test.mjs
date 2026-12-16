@@ -11,7 +11,7 @@ import { renderLoon, renderModule, renderQuanX, renderStash } from "../src/modul
  * 并且彼此对得上：拦截地址、主机名、超时、参数、脚本文件名。
  */
 const BASE = "https://raw.example.com/me/repo/main/dist";
-const ICON = "https://raw.example.com/me/repo/main/docs/icon.png";
+const ICON = "https://raw.githubusercontent.com/githubdulong/Script/master/BabyBackup/icons/siri-llm.png";
 const options = { version: "1.2.3", date: "2026-11-05 03:12:00", scriptBase: BASE };
 const files = { Surge: renderModule(options), Loon: renderLoon(options), "Quantumult X": renderQuanX(options), Stash: renderStash(options) };
 const HOSTS = [SIRI_HOST, OAUTH_HOST, IMAGE_HOST];
@@ -59,7 +59,7 @@ test("Loon：元信息的顺序和写法同用户的 .lpx（#!key=value，等号
 	);
 	assert.ok(header.includes(`#!icon=${ICON}`));
 	assert.ok(header.includes("#!name=Siri 大模型"));
-	assert.ok(header.includes("#!author=ios151[https://t.me/ios151]"));
+	assert.ok(header.includes("#!author=baby"));
 	assert.ok(header.includes("#!system=ios"));
 	assert.ok(header.includes("#!loon_version=3.5.1(978)"));
 	assert.ok(header.includes("#!date=2026-11-05 03:12:00"));
@@ -118,14 +118,11 @@ test("Loon [Script]：旧语法 http-request <正则> script-path=…，参数�
 	assert.equal(tags.size, HOOKS.length, "每条的标签不重复");
 });
 
-test("Quantumult X：只有 [rewrite_local] 和 [mitm]，没有注释和参数；要读请求体的用 script-analyze-echo-response，其余用 script-echo-response", () => {
+test("Quantumult X：远程重写文件，只有规则和 hostname 行，没有段头、注释和参数；要读请求体的用 script-analyze-echo-response，其余用 script-echo-response", () => {
 	const all = lines(files["Quantumult X"]);
-	assert.deepEqual(
-		all.filter(line => /^\[.*\]$/.test(line)),
-		["[rewrite_local]", "[mitm]"],
-	);
+	assert.ok(!all.some(line => /^\[.*\]$/.test(line)), "远程重写不能带段头，QX 会报 Invalid Line");
 	assert.ok(!all.some(line => /^\s*[#;]/.test(line)), "配置里没有注释");
-	const rules = section(files["Quantumult X"], "[rewrite_local]");
+	const rules = all.filter(line => line && !line.startsWith("hostname = "));
 	assert.equal(rules.length, HOOKS.length);
 	for (const [index, line] of rules.entries()) {
 		const match = /^(\S+) url (script-analyze-echo-response|script-echo-response) (\S+)$/.exec(line);
@@ -135,7 +132,7 @@ test("Quantumult X：只有 [rewrite_local] 和 [mitm]，没有注释和参数�
 		assert.equal(match[2], surgeHook(name).body ? "script-analyze-echo-response" : "script-echo-response", `${name}`);
 		assert.equal(match[3], `${BASE}/SiriLLM.${name}.js`);
 	}
-	assert.deepEqual(section(files["Quantumult X"], "[mitm]"), [`hostname = ${HOSTS.join(", ")}`]);
+	assert.deepEqual(all.filter(line => line.startsWith("hostname = ")), [`hostname = ${HOSTS.join(", ")}`]);
 });
 
 test("Stash：顶层键的顺序、单引号字符串、日期只取年月日、版本，和用户的 .stoverride 一样的缩进", () => {
@@ -224,7 +221,7 @@ test("四个文件里的主机名一样、拦截地址都是 constants 里的那
 	const hostLists = {
 		Surge: /hostname = %APPEND% (.*)/.exec(files.Surge)[1],
 		Loon: section(files.Loon, "[MitM]")[0].slice("hostname = ".length),
-		"Quantumult X": section(files["Quantumult X"], "[mitm]")[0].slice("hostname = ".length),
+		"Quantumult X": lines(files["Quantumult X"]).find(line => line.startsWith("hostname = ")).slice("hostname = ".length),
 		Stash: HOSTS.join(", "),
 	};
 	for (const [app, list] of Object.entries(hostLists)) assert.equal(list, HOSTS.join(", "), app);
@@ -252,7 +249,7 @@ test("脚本路径：不给网址前缀就是文件名；前缀末尾有斜杠�
 	}
 });
 
-test("图标：脚本前缀以 /dist 结尾才写图标地址（换成 /docs/icon.png），其余情况不写；Quantumult X 没有图标字段", () => {
+test("图标：给了脚本前缀就写本仓库图标地址，没给就不写；Quantumult X 没有图标字段", () => {
 	const expected = { Surge: `#!icon = ${ICON}`, Loon: `#!icon=${ICON}`, Stash: `icon: '${ICON}'` };
 	const render = scriptBase => ({ Surge: renderModule({ version: "1", date: "d", scriptBase }), Loon: renderLoon({ date: "d", scriptBase }), Stash: renderStash({ version: "1", date: "d", scriptBase }) });
 	for (const scriptBase of [BASE, `${BASE}/`]) {
