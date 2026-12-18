@@ -19,12 +19,12 @@ export class UpstreamError extends Error {
 }
 
 /**
- * 判断这个错误是不是「模型 / 中转不支持工具调用」。是的话可以去掉工具再试一次。
+ * 判断这个错误是不是「模型 / 中转不支持工具调用」。是的话可以去掉工具再试一次（Claude 的管理员关了联网搜索时，400 里只说 web search is not enabled，也算）。
  * 正则里的「工具」用 Unicode 转义写，保证打包后的脚本全是 ASCII。
  * @param {unknown} error 捕获到的错误
  * @returns {boolean} 是否应该改用不带工具的请求重试
  */
-export const toolsRejected = error => error instanceof UpstreamError && [400, 404, 422].includes(error.status) && /tool|function|\u5de5\u5177/i.test(error.message);
+export const toolsRejected = error => error instanceof UpstreamError && [400, 404, 422].includes(error.status) && /tool|function|web.?search|google.?search|\u5de5\u5177/i.test(error.message);
 
 /**
  * \u5224\u65ad\u8fd9\u4e2a\u9519\u8bef\u662f\u4e0d\u662f\u300c\u6a21\u578b\u4e0d\u63a5\u53d7\u56fe\u7247\u300d\uff08\u6587\u5b57\u6a21\u578b\u6536\u5230\u56fe\u7247\u65f6\uff0c\u670d\u52a1\u5546\u901a\u5e38\u56de 400 / 415 / 422 \u5e76\u63d0\u5230 image\uff09\u3002
@@ -32,7 +32,7 @@ export const toolsRejected = error => error instanceof UpstreamError && [400, 40
  * @param {unknown} error \u6355\u83b7\u5230\u7684\u9519\u8bef
  * @returns {boolean} \u662f\u4e0d\u662f\u56fe\u7247\u88ab\u62d2\u7edd\u4e86
  */
-export const imageRejected = error => error instanceof UpstreamError && [400, 415, 422].includes(error.status) && /image|vision|multimodal|multi-modal|input_image|\u56fe/i.test(error.message);
+export const imageRejected = error => error instanceof UpstreamError && [400, 415, 422].includes(error.status) && /image|vision|multimodal|multi-modal|input_image|inline_?data|\u56fe/i.test(error.message);
 
 /**
  * 网络请求失败时，把错误变成一句话（Surge 的 $httpClient 回调给的错误可能是字符串）。
@@ -42,7 +42,7 @@ export const imageRejected = error => error instanceof UpstreamError && [400, 41
 export const failureText = error => (typeof error === "string" ? error : (error?.message ?? String(error)));
 
 /** 连接被对方断开一类的瞬时错误（不含超时）：多半是复用了已经失效的空闲连接，重发一次就能通 */
-const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|stream closed|unexpected end/i;
+const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|socket closed|stream closed|unexpected end/i;
 /** 上游回 503 是模型太忙（Gemini 的「high demand」就是这样）：隔一会儿再发一次，多半就通了 */
 const BUSY_STATUS = 503;
 const BUSY_PAUSE_MS = 1000;
@@ -111,6 +111,7 @@ export function authHeaders(cfg) {
 		}
 		return headers;
 	}
+	if (cfg.format === "gemini") return cfg.key ? { "x-goog-api-key": cfg.key } : {};
 	if (cfg.format === "azure") return cfg.key ? { "api-key": cfg.key } : {};
 	return cfg.key ? { Authorization: `Bearer ${cfg.key}` } : {};
 }
@@ -138,14 +139,18 @@ export function mergeHeaders(base, extra) {
  */
 export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ ...defaults, Accept: "application/json", "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg) }, cfg.headers);
 
+/** 发给对话模型前去掉本地生成图引用（仅用于本地改图，不能作为 assistant 图片发给上游） */
+const modelParts = parts => parts.filter(part => part.type !== "image_ref");
+
 /**
  * 内部 parts → OpenAI content。没有图片时压成字符串，兼容最广的 OpenAI 兼容服务。
  * @param {object[]} parts 内部消息片段
  * @returns {string|object[]} 字符串或 content 数组
  */
 function openAIContent(parts) {
-	if (parts.every(p => p.type === "text")) return parts.map(p => p.text).join("\n");
-	return parts.map(p => (p.type === "text" ? { type: "text", text: p.text } : { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } }));
+	const list = modelParts(parts);
+	if (list.every(p => p.type === "text")) return list.map(p => p.text).join("\n");
+	return list.map(p => (p.type === "text" ? { type: "text", text: p.text } : { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } }));
 }
 
 /**
@@ -163,6 +168,18 @@ const anthropicBlock = part => (part.type === "text" ? { type: "text", text: par
  */
 const responsesPart = (role, part) => (part.type === "text" ? { type: role === "assistant" ? "output_text" : "input_text", text: part.text } : { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` });
 
+/** 内部 part → Gemini 原生 part（文字或 inlineData 图片） */
+const geminiPart = part => (part.type === "text" ? { text: part.text } : { inlineData: { mimeType: part.mime, data: part.data } });
+
+/** JSON Schema 转 Gemini 原生 functionDeclarations.parameters（type 转大写） */
+function geminiSchema(schema) {
+	if (!schema || typeof schema !== "object") return schema;
+	if (Array.isArray(schema)) return schema.map(geminiSchema);
+	return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, key === "type" && typeof value === "string" ? value.toUpperCase() : geminiSchema(value)]));
+}
+
+const geminiEndpoint = (baseURL, model) => `${apiRoot(baseURL).replace(/\/openai$/i, "")}/models/${encodeURIComponent(model.replace(/^models\//, ""))}:generateContent`;
+
 /**
  * Azure OpenAI 的接口地址：{资源地址}/openai/deployments/{部署名}{接口}?api-version=…
  * @param {{baseURL:string,model:string,apiVersion?:string}} cfg 配置（model 填的是部署名）
@@ -172,13 +189,25 @@ const responsesPart = (role, part) => (part.type === "text" ? { type: role === "
 const azureEndpoint = (cfg, path) => `${cfg.baseURL.replace(/\/+$/, "")}/openai/deployments/${encodeURIComponent(cfg.model)}${path}?api-version=${encodeURIComponent(cfg.apiVersion ?? DEFAULT_AZURE_VERSION)}`;
 
 /**
+ * 把工具写进请求体：客户端工具（模型调用后由脚本执行）按各家的写法转一遍，后面接上服务商自己执行的工具；一个都没有就不写 tools。
+ * @param {object} body 请求体（直接修改）
+ * @param {{name:string,description:string,parameters:object}[]|undefined} tools 客户端工具
+ * @param {object[]|undefined} serverTools 服务商自己执行的工具，原样放进去
+ * @param {(tool:{name:string,description:string,parameters:object}) => object} shape 这一家的客户端工具写法
+ */
+function setTools(body, tools, serverTools, shape) {
+	const list = [...(tools ?? []).map(shape), ...(serverTools ?? [])];
+	if (list.length > 0) body.tools = list;
+}
+
+/**
  * 按配置构造发给模型的请求（非流式：Surge 脚本只能等完整结果再一次性返回给 Siri）。
  * 接口格式有四种：openai（/chat/completions）、responses（/responses）、anthropic（/messages）、azure（Azure OpenAI 的部署地址）。
  * 自定义服务商里填的「额外请求头」「额外请求体参数」最后合并进去，同名的以用户填的为准。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {string} system 系统提示词
  * @param {{role:string,parts:object[]}[]} messages 内部消息
- * @param {{maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[]}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的客户端函数工具；serverTools 是透传给服务商的原生工具（如 DeepSeek 联网工具）
+ * @param {{maxTokens?:number,tools?:{name:string,description:string,parameters:object}[],serverTools?:object[]}} [options] maxTokens 覆盖 cfg.maxTokens；tools 是可以让模型调用的工具；serverTools 是服务商自己执行的工具（如 DeepSeek 联网搜索），原样放进 tools
  * @returns {{url:string,headers:Record<string,string>,body:string}} 请求
  */
 export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools } = {}) {
@@ -189,28 +218,40 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 			model: cfg.model,
 			max_tokens: maxTokens || ANTHROPIC_DEFAULT_MAX_TOKENS,
 			system,
-			messages: messages.map(m => ({ role: m.role, content: m.parts.map(anthropicBlock) })),
+			messages: messages.map(m => ({ role: m.role, content: modelParts(m.parts).map(anthropicBlock) })),
 		};
-		const allTools = [...(tools ?? []).map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })), ...(serverTools ?? [])];
-		if (allTools.length) body.tools = allTools;
+		setTools(body, tools, serverTools, t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
+	}
+	if (cfg.format === "gemini") {
+		const { generationConfig, ...restBody } = cfg.body ?? {};
+		const body = {
+			systemInstruction: { parts: [{ text: system }] },
+			contents: messages.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: modelParts(m.parts).map(geminiPart) })),
+		};
+		if (maxTokens || generationConfig) body.generationConfig = { ...(maxTokens && { maxOutputTokens: maxTokens }), ...generationConfig };
+		const geminiTools = [];
+		if (tools?.length) geminiTools.push({ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: geminiSchema(t.parameters) })) });
+		if (serverTools?.length) geminiTools.push(...serverTools);
+		if (geminiTools.length > 0) body.tools = geminiTools;
+		return { url: geminiEndpoint(cfg.baseURL, cfg.model), headers, body: JSON.stringify({ ...body, ...restBody }) };
 	}
 	if (cfg.format === "responses") {
 		// store: false —— 不让服务商替你保存这次对话
-		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) })) };
+		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: modelParts(m.parts).map(part => responsesPart(m.role, part)) })) };
 		if (maxTokens) body.max_output_tokens = maxTokens;
-		const allTools = [...(tools ?? []).map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })), ...(serverTools ?? [])];
-		if (allTools.length) body.tools = allTools;
+		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
 		return finish(endpoint(cfg.baseURL, "/responses"), body);
 	}
-	const allTools = [...(tools ?? []).map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })), ...(serverTools ?? [])];
-	const needReasoning = cfg.preserveReasoning === true && allTools.length > 0 && cfg.body?.thinking?.type !== "disabled";
+	// DeepSeek 思考模式带工具：历史 assistant 必须回传 reasoning_content（没有时补空串），否则 400。
+	// 这段只用于 OpenAI Chat 格式（DeepSeek 用的格式）；其他格式不认这个字段。
+	const needReasoning = cfg.preserveReasoning === true && Boolean(tools?.length || serverTools?.length) && cfg.body?.thinking?.type !== "disabled";
 	const toOpenAIMessage = m => {
-		const msg = { role: m.role, content: openAIContent(m.parts) };
-		if (m.role === "assistant" && (typeof m.reasoning === "string" ? cfg.preserveReasoning === true : needReasoning)) {
-			msg.reasoning_content = typeof m.reasoning === "string" ? m.reasoning : "";
+		const message = { role: m.role, content: openAIContent(m.parts) };
+		if (m.role === "assistant" && cfg.preserveReasoning === true && (typeof m.reasoning === "string" || needReasoning)) {
+			message.reasoning_content = typeof m.reasoning === "string" ? m.reasoning : "";
 		}
-		return msg;
+		return message;
 	};
 	const body = {
 		model: cfg.model,
@@ -219,7 +260,7 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 	};
 	// 不默认限制长度：GPT-5 / o 系列等推理模型不接受 max_tokens，且会把额度花在思考上
 	if (maxTokens) body[cfg.maxTokensField ?? "max_tokens"] = maxTokens;
-	if (allTools.length) body.tools = allTools;
+	setTools(body, tools, serverTools, t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
 	return finish(cfg.format === "azure" ? azureEndpoint(cfg, "/chat/completions") : endpoint(cfg.baseURL, "/chat/completions"), body);
 }
 
@@ -284,16 +325,17 @@ function extractResponses(json) {
 	};
 }
 
-/** 最多保留多少条网址引用，避免单个响应事件过大 */
+/** 最多保留多少条网址引用，免得一个响应事件太大 */
 export const MAX_CITATIONS = 20;
 
 /**
- * 从上游响应（OpenAI Chat / OpenAI Responses / Anthropic Messages / 顶层 citations）提取并去重网址引用。
- * 统一整理为 Siri 识别的 `{ type: "url_citation", url_citation: { index, title, url } }`。
- * @param {object} json 上游 JSON 对象或流式分片
- * @param {object[]} [out=[]] 累加目标数组
- * @param {Set<string>} [seen=new Set()] 已收录网址集合（去重）
- * @returns {object[]} 规范化后的引用列表
+ * 从响应里取出网址引用，统一成 Siri 认的 { type: "url_citation", url_citation: { index, title, url } }，按网址去重，只收 http(s)。
+ * 各家放的位置不一样：Chat 的 message.annotations（流式是 delta.annotations）、Responses 的 output[].content[].annotations 和
+ * annotation.added 事件、Anthropic 的 content[].citations 和 citations_delta、顶层的 citations（网址字符串数组）。
+ * @param {object} json 解析后的响应，或流式的一个分片
+ * @param {object[]} [out] 收集到这个数组里（流式时各分片共用一个，编号接着往下排）
+ * @param {Set<string>} [seen] 已经收过的网址（和 out 一起共用）
+ * @returns {object[]} out
  */
 export function extractAnnotations(json, out = [], seen = new Set()) {
 	const push = item => {
@@ -302,17 +344,15 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 		const url = typeof item === "string" ? item.trim() : typeof cite?.url === "string" ? cite.url.trim() : "";
 		if (!/^https?:\/\/\S+$/i.test(url) || seen.has(url)) return;
 		seen.add(url);
-		const rawTitle = typeof cite?.title === "string" ? cite.title.replace(/\s+/g, " ").trim() : "";
-		out.push({ type: "url_citation", url_citation: { index: out.length, title: rawTitle || url, url } });
+		const title = typeof cite?.title === "string" ? cite.title.replace(/\s+/g, " ").trim() : "";
+		out.push({ type: "url_citation", url_citation: { index: out.length, title: title || url, url } });
 	};
 	const collect = list => {
 		if (Array.isArray(list)) for (const item of list) push(item);
 	};
 	const collectOutput = output => {
 		if (!Array.isArray(output)) return;
-		for (const item of output) {
-			if (Array.isArray(item?.content)) for (const part of item.content) collect(part?.annotations);
-		}
+		for (const item of output) if (Array.isArray(item?.content)) for (const part of item.content) collect(part?.annotations);
 	};
 
 	const choice = json?.choices?.[0];
@@ -321,55 +361,87 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 	collectOutput(json?.output);
 	if (json?.type === "response.output_text.annotation.added") push(json.annotation);
 	if (json?.type === "response.completed") collectOutput(json.response?.output);
-	if (Array.isArray(json?.content)) for (const block of json.content) collect(block?.citations);
+	if (Array.isArray(json?.content)) {
+		for (const block of json.content) {
+			collect(block?.citations);
+			if (block?.type === "web_search_tool_result") collect(block?.content);
+		}
+	}
 	if (json?.type === "content_block_delta" && json.delta?.type === "citations_delta") push(json.delta.citation);
+	const chunks = json?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+	if (Array.isArray(chunks)) for (const chunk of chunks) if (chunk?.web) push({ url: chunk.web.uri, title: chunk.web.title });
 	collect(json?.citations);
 	return out;
 }
 
-const withExtras = (reply, annotations, reasoning) => ({
-	...reply,
-	...(annotations?.length && { annotations }),
-	...(typeof reasoning === "string" && { reasoning }),
-});
+/**
+ * 从 Gemini 原生 :generateContent 的返回里取出回答文本和函数调用（跳过 thought 思考片段）。
+ * @param {object} json 解析后的响应
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ */
+function extractGemini(json) {
+	const candidate = json.candidates?.[0];
+	const parts = candidate?.content?.parts ?? [];
+	const text = parts
+		.filter(part => !part.thought && typeof part.text === "string")
+		.map(part => part.text)
+		.join("");
+	const toolCalls = parts.filter(part => part.functionCall).map(part => ({ name: part.functionCall.name, arguments: toolArguments(part.functionCall.args) }));
+	if (!text && toolCalls.length === 0) {
+		const blocked = json.promptFeedback?.blockReason;
+		if (blocked) throw new UpstreamError(`上游拦截了这条请求（${blocked}）。`);
+		const reason = candidate?.finishReason;
+		if (reason && !["STOP", "MAX_TOKENS"].includes(reason)) throw new UpstreamError(`上游没有返回内容（${reason}）。`);
+	}
+	return { text, toolCalls };
+}
 
 /**
- * 从一个 JSON 对象里取出回答、工具调用、可选的网址引用与思考内容（OpenAI / OpenAI Responses / Anthropic 三种格式，含流式分片）。
+ * 从一个 JSON 对象里取出回答和工具调用（OpenAI / OpenAI Responses / Anthropic / Gemini 四种格式，含流式分片）。
  * @param {object} json 解析后的响应
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[],reasoning?:string}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
  */
-function extractReply(json) {
+function extractAnswer(json) {
 	if (json.type === "error" || json.error) throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json))}`);
-	const annotations = extractAnnotations(json);
+	// Gemini 原生：candidates 数组（或 promptFeedback 拦截）
+	if (Array.isArray(json.candidates) || json.promptFeedback) return extractGemini(json);
 	// OpenAI Responses：整段返回的是 output 数组；流式分片的事件名都以 response. 开头，只有 output_text.delta 里有文字
-	if (json.type === "response.output_text.delta") return withExtras({ text: String(json.delta ?? ""), toolCalls: [] }, annotations);
+	if (json.type === "response.output_text.delta") return { text: String(json.delta ?? ""), toolCalls: [] };
 	if (json.type === "response.failed") throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json.response?.error ?? json))}`);
-	if (Array.isArray(json.output)) return withExtras(extractResponses(json), annotations);
-	if (typeof json.type === "string" && json.type.startsWith("response.")) return withExtras({ text: "", toolCalls: [] }, annotations);
+	if (Array.isArray(json.output)) return extractResponses(json);
+	if (typeof json.type === "string" && json.type.startsWith("response.")) return { text: "", toolCalls: [] };
 	// Anthropic：content 是 block 数组；流式分片是 content_block_delta
-	if (json.type === "content_block_delta") return withExtras({ text: json.delta?.type === "text_delta" ? json.delta.text : "", toolCalls: [] }, annotations);
+	if (json.type === "content_block_delta") return { text: json.delta?.type === "text_delta" ? json.delta.text : "", toolCalls: [] };
 	if (Array.isArray(json.content)) {
-		return withExtras({
+		return {
 			text: json.content
 				.filter(block => block.type === "text")
 				.map(block => block.text)
 				.join(""),
 			toolCalls: json.content.filter(block => block.type === "tool_use").map(block => ({ name: block.name, arguments: toolArguments(block.input) })),
-		}, annotations);
+		};
 	}
 	// OpenAI：message.content 可能是字符串或分段数组；流式分片是 delta.content
 	const choice = json.choices?.[0];
 	const message = choice?.message;
 	const content = message?.content ?? choice?.delta?.content ?? message?.refusal;
-	const reasoning = typeof message?.reasoning_content === "string" ? message.reasoning_content : typeof choice?.delta?.reasoning_content === "string" ? choice.delta.reasoning_content : undefined;
-	return withExtras(
-		{
-			text: Array.isArray(content) ? content.map(part => part.text ?? "").join("") : typeof content === "string" ? content : "",
-			toolCalls: (message?.tool_calls ?? []).map(call => ({ name: call.function?.name, arguments: toolArguments(call.function?.arguments) })),
-		},
-		annotations,
-		reasoning,
-	);
+	const reasoning = message?.reasoning_content ?? choice?.delta?.reasoning_content;
+	return {
+		text: Array.isArray(content) ? content.map(part => part.text ?? "").join("") : typeof content === "string" ? content : "",
+		toolCalls: (message?.tool_calls ?? []).map(call => ({ name: call.function?.name, arguments: toolArguments(call.function?.arguments) })),
+		...(typeof reasoning === "string" && { reasoning }),
+	};
+}
+
+/**
+ * 回答和工具调用之外，再带上网址引用（没有引用就不带 annotations）。
+ * @param {object} json 解析后的响应
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}} 回答、工具调用和引用
+ */
+function extractReply(json) {
+	const reply = extractAnswer(json);
+	const annotations = extractAnnotations(json);
+	return annotations.length > 0 ? { ...reply, annotations } : reply;
 }
 
 /**
@@ -377,7 +449,7 @@ function extractReply(json) {
  * @param {number} status HTTP 状态码
  * @param {string} body 响应体文本
  * @param {string} [contentType] 响应的 Content-Type（只用在「内容是空的」的报错里）
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}} 回答文本、工具调用和网址引用
  * @throws {UpstreamError} 状态码不是 2xx、内容不是 JSON、或上游返回了错误信息时
  */
 export function parseResponse(status, body, contentType) {
@@ -387,11 +459,11 @@ export function parseResponse(status, body, contentType) {
 }
 
 /**
- * 把响应体解析成回答和工具调用（还没去掉思考过程）。
+ * 把响应体解析成回答、工具调用和网址引用（还没去掉思考过程）。
  * @param {string} body 响应体文本
  * @param {number} status HTTP 状态码
  * @param {string} [contentType] 响应的 Content-Type
- * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}} 回答文本、工具调用和网址引用
  */
 function parseReplyBody(body, status, contentType) {
 	if (/^\s*(data|event):/.test(body)) {
@@ -405,17 +477,17 @@ function parseReplyBody(body, status, contentType) {
 			.map(line => line.slice(5).trim())
 			.filter(data => data && data !== "[DONE]")
 			.map(data => {
-				const parsed = JSON.parse(data);
-				const chunk = extractReply(parsed);
-				extractAnnotations(parsed, annotations, seen);
-				if (typeof chunk.reasoning === "string") {
+				const chunk = JSON.parse(data);
+				extractAnnotations(chunk, annotations, seen);
+				const answer = extractAnswer(chunk);
+				if (typeof answer.reasoning === "string") {
 					hasReasoning = true;
-					reasoning += chunk.reasoning;
+					reasoning += answer.reasoning;
 				}
-				return chunk.text;
+				return answer.text;
 			})
 			.join("");
-		return withExtras({ text, toolCalls: [] }, annotations, hasReasoning ? reasoning : undefined);
+		return { text, toolCalls: [], ...(annotations.length > 0 && { annotations }), ...(hasReasoning && { reasoning }) };
 	}
 	let json;
 	try {
@@ -445,8 +517,8 @@ export function stripThinking(text) {
  * 调用模型并返回完整回答。连接被对方断开、或上游回 503（太忙）且时间够用时，会自动重发一次（见 fetchWithRetry）。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {{role:string,parts:object[]}[]} messages 内部消息
- * @param {{maxTokens?:number,timeout?:number,tools?:object[],serverTools?:object[],now?:Date,system?:string}} [options] 覆盖 cfg 里的 maxTokens / timeout（秒）、系统提示词（默认用 cfg.system，写作工具用自己的），可调用的客户端工具与服务端原生工具，以及写进系统提示词的「当前时间」（默认取现在，测试时可以传入）
- * @returns {Promise<{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[],reasoning?:string}>} 回答文本与工具调用
+ * @param {{maxTokens?:number,timeout?:number,tools?:object[],serverTools?:object[],now?:Date,system?:string}} [options] 覆盖 cfg 里的 maxTokens / timeout（秒）、系统提示词（默认用 cfg.system，写作工具用自己的），可调用的工具、服务商自己执行的工具（见 buildRequest），以及写进系统提示词的「当前时间」（默认取现在，测试时可以传入）
+ * @returns {Promise<{text:string,toolCalls:{name:string,arguments:object}[],annotations?:object[]}>} 回答文本、工具调用和网址引用
  * @throws {UpstreamError} 网络失败、非 2xx、上游报错时，message 是可直接给用户看的中文
  */
 export async function callModel(cfg, messages, { maxTokens, timeout = cfg.timeout, tools, serverTools, now = new Date(), system = cfg.system } = {}) {

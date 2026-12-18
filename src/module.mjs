@@ -3,8 +3,8 @@ import { ENTRY_PATH, IMAGE_HOST, OAUTH_HOST, PATTERNS, SIRI_HOST } from "./const
 
 const NAME = "Siri 大模型";
 const AUTHOR = "baby";
-const HOMEPAGE = "https://github.com/githubdulong/Script/tree/master/BabyBackup/siri-llm";
-const ICON = "https://raw.githubusercontent.com/githubdulong/Script/master/BabyBackup/icons/siri-llm.png";
+const HOMEPAGE = "https://github.com/SirilLM/siri-llm";
+const ICON = "https://raw.githubusercontent.com/SirilLM/siri-llm/main/icons/siri-llm.png";
 const HOSTS = [SIRI_HOST, OAUTH_HOST, IMAGE_HOST];
 /** iOS 设置里「千问 > 反馈与申诉」打开的地址，会直接跳到设置面板（Stash 磁贴点一下就到） */
 const ENTRY_URL = `https://${OAUTH_HOST}${ENTRY_PATH}`;
@@ -27,7 +27,7 @@ const scriptUrl = scriptBase => name => {
 	return scriptBase ? `${scriptBase.replace(/\/+$/, "")}/${file}` : file;
 };
 
-/** 图标地址：脚本前缀末尾的 /dist 换成 /docs/icon.png；前缀不是这个形状（或没给）就没有图标 */
+/** 图标地址：脚本前缀以 /dist 结尾才写，固定是仓库里的 icons/siri-llm.png；前缀不是这个形状（或没给）就没有图标 */
 const iconUrl = scriptBase => (/\/dist\/*$/.test(scriptBase) ? ICON : "");
 
 /**
@@ -101,7 +101,7 @@ export function renderLoon({ date, scriptBase = "" }) {
 		`#!desc=${WHAT}${MODELS}密钥和模型名可以在插件参数里填，也可以在设置面板里改：iOS 设置 > 千问 > 反馈与申诉。`,
 		`#!author=${AUTHOR}`,
 		"#!tag=AI",
-		"#!system=ios",
+		"#!system=iOS,iPadOS,macOS",
 		"#!loon_version=3.5.1(978)",
 		`#!homepage=${HOMEPAGE}`,
 		...(icon ? [`#!icon=${icon}`] : []),
@@ -209,6 +209,39 @@ export function renderStash({ version, date, scriptBase = "" }) {
 		"",
 		"script-providers:",
 		...providers,
+		"",
+	].join("\n");
+}
+
+/**
+ * 生成 Shadowrocket 模块（.sgmodule）的文本。
+ * 没有 Surge 的 [Panel]、#!arguments 和 argument=，设置都在网页设置面板里改；脚本用 WebView 引擎（小火箭 2.2.78 起支持）。
+ * 写法：参数紧凑无空格、script-path 紧跟 pattern、requires-body=true。
+ * @param {{version:string,date:string,scriptBase?:string}} options scriptBase 同 renderModule
+ * @returns {string} 模块文件内容
+ */
+export function renderShadowrocket({ version, date, scriptBase = "" }) {
+	const at = scriptUrl(scriptBase);
+	const icon = iconUrl(scriptBase);
+	const scripts = HOOKS.map(({ name, pattern, body, binary, timeout }) => {
+		const options = ["type=http-request", `pattern=${pattern}`, `script-path=${at(name)}`, ...(body ? ["requires-body=true", `max-size=${body}`] : []), ...(binary ? ["binary-body-mode=1"] : []), `timeout=${timeout}`, "engine=webview"];
+		return `SiriLLM.${name} = ${options.join(",")}`;
+	});
+	return [
+		`#!name=${NAME}`,
+		`#!desc=${WHAT}${MODELS}密钥和模型名在设置面板里填写：iOS 设置 > 千问 > 反馈与申诉。`,
+		`#!author=${AUTHOR}`,
+		"#!system=ios",
+		"#!category=AI",
+		`#!version=${version}`,
+		`#!date=${date}`,
+		...(icon ? [`#!icon=${icon}`] : []),
+		"",
+		"[Script]",
+		...scripts,
+		"",
+		"[MITM]",
+		`hostname = %APPEND% ${HOSTS.join(", ")}`,
 		"",
 	].join("\n");
 }

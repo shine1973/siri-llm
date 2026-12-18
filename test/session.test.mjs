@@ -186,7 +186,6 @@ test("思考内容 reasoning：原样存入与取回、单条超长会截断并�
 	assert.equal(recalled[1].reasoning.length, KEEP_REASONING_CHARS);
 	assert.equal(withReasoning[1].reasoning.length, KEEP_REASONING_CHARS + 500, "不改动传入对象");
 
-	// 大量 reasoning 也要计入 KEEP_CHARS：超过 2.4 万字时会从最早的回合丢弃
 	const rChunk = "想".repeat(KEEP_REASONING_CHARS);
 	const longTalk = [];
 	for (let i = 0; i < 8; i++) {
@@ -200,12 +199,11 @@ test("思考内容 reasoning：原样存入与取回、单条超长会截断并�
 	assert.equal(budgetKept.at(-1).parts[0].text, "第7答");
 });
 
-test("照片与 reasoning 共存：同时保留照片和思考内容，照片超限降级时也完整保留 reasoning", () => {
+test("照片与 reasoning 共存：照片超限降级时也完整保留 reasoning", () => {
 	surge.reset();
 	const talk = [withPhoto(1200, "看看这张图"), { role: "assistant", parts: [{ type: "text", text: "分析结果" }], reasoning: "推理链" }];
 	assert.equal(rememberConversation("sess_combo", talk, 10), true);
 	assert.deepEqual(recallConversation("sess_combo", 10), talk);
-
 	const { write } = globalThis.$persistentStore;
 	try {
 		globalThis.$persistentStore.write = (value, key) => value.length < 10_000 && write(value, key);
